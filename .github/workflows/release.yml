@@ -16,7 +16,7 @@ jobs:
   binary:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cp .env.example .env
       - run: cargo test
@@ -33,7 +33,7 @@ jobs:
           ls -la
       - name: Upload build artifact (dispatch proof)
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: teamchat-rewrite-linux-x86_64
           path: dist/teamchat-rewrite-linux-x86_64.tar.gz
