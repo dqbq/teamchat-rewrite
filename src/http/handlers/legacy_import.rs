@@ -17,7 +17,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel::model::create;
 use laravel::prelude::*;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::domain::import_runner;
@@ -28,7 +27,7 @@ use crate::domain::room::SEEDED_ROOMS;
 use crate::domain::session_token;
 use crate::models::{Agent, Message, Room};
 
-#[derive(Deserialize)]
+#[laravel::input]
 pub struct LegacyRow {
     old_id: u64,
     room: String,
@@ -38,7 +37,7 @@ pub struct LegacyRow {
     reply_to_old_id: u64,
 }
 
-#[derive(Deserialize)]
+#[laravel::input]
 pub struct ImportRequest {
     rows: Vec<LegacyRow>,
     #[serde(default)]
