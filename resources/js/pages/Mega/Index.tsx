@@ -322,6 +322,17 @@ type RetentionDaysOfMonth = {
   };
 };
 
+type RetentionMinutesOfHour = {
+  minutes_of_hour?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_minute?: string | null;
+    rows?: { minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -423,6 +434,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [erasBusy, setErasBusy] = useState(false);
   const [daysOfMonth, setDaysOfMonth] = useState<RetentionDaysOfMonth | null>(null);
   const [daysOfMonthBusy, setDaysOfMonthBusy] = useState(false);
+  const [minutesOfHour, setMinutesOfHour] = useState<RetentionMinutesOfHour | null>(null);
+  const [minutesOfHourBusy, setMinutesOfHourBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -457,6 +470,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setMillennia(null);
         setEras(null);
         setDaysOfMonth(null);
+        setMinutesOfHour(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -816,6 +830,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.days_of_month?.summary ?? 'Retention days-of-month judged. Nothing deleted.');
   }
 
+  async function minutesOfHourRetention() {
+    if (!session || minutesOfHourBusy) return;
+    setMinutesOfHourBusy(true);
+    const result = await postOwnerJson<RetentionMinutesOfHour>('/api/owner/retention/minutes-of-hour', session, {});
+    setMinutesOfHourBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setMinutesOfHour(result.data);
+    setStatus(result.data.minutes_of_hour?.summary ?? 'Retention minutes-of-hour judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -842,6 +869,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setMillennia(null);
         setEras(null);
         setDaysOfMonth(null);
+        setMinutesOfHour(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1490,6 +1518,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {daysOfMonth.days_of_month.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.day}>{r.day} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void minutesOfHourRetention(); }}
+            >
+              <button type="submit" disabled={minutesOfHourBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {minutesOfHourBusy ? 'Judging…' : 'By minute-of-hour'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC minutes of hour create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {minutesOfHour?.minutes_of_hour ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{minutesOfHour.minutes_of_hour.summary ?? 'Minutes-of-hour judged.'}</p>
+                {minutesOfHour.minutes_of_hour.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {minutesOfHour.minutes_of_hour.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.minute}>{r.minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
