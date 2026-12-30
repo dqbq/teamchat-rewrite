@@ -51,6 +51,25 @@ pub fn agents_in_room(room: &str) -> Vec<RosterAgent> {
     AGENTS.iter().copied().filter(|a| a.room == room).collect()
 }
 
+/// Names that count as members of `room` for mention binding.
+/// The coordinator is a member of every room; everyone else only
+/// their seeded room. Composer preview and the posting path share
+/// this so a preview can never promise a notification posting
+/// would refuse.
+pub fn room_member_names(room: &str) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> =
+        agents_in_room(room).iter().map(|a| a.name).collect();
+    if !names.contains(&"brainGAS") {
+        names.push("brainGAS");
+    }
+    names
+}
+
+/// Every seeded agent name, for outsider-vs-unknown binding.
+pub fn known_agent_names() -> Vec<&'static str> {
+    AGENTS.iter().map(|a| a.name).collect()
+}
+
 pub fn tasks_in_room(room: &str) -> Vec<RosterTask> {
     TASKS.iter().copied().filter(|t| t.room == room).collect()
 }
@@ -91,5 +110,16 @@ mod tests {
         }
         assert!(agents_in_room("nope").is_empty());
         assert!(!is_known_room("nope"));
+    }
+
+    #[test]
+    fn coordinator_is_member_of_every_room() {
+        for (room, _) in crate::domain::room::SEEDED_ROOMS {
+            assert!(room_member_names(room).contains(&"brainGAS"), "{room}");
+        }
+        // An agi-lab engineer is not an upgrade-lab member, but is known.
+        assert!(!room_member_names("upgrade-lab").contains(&"theorem-36"));
+        assert!(known_agent_names().contains(&"theorem-36"));
+        assert_eq!(known_agent_names().len(), AGENTS.len());
     }
 }

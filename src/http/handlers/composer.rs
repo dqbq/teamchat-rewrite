@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::domain::composer::{DraftState, compose, reply_binding};
 use crate::domain::mention::bind_mentions;
-use crate::domain::roster::{AGENTS, agents_in_room, is_known_room};
+use crate::domain::roster::{is_known_room, known_agent_names, room_member_names};
 use crate::models::{Message, Room};
 
 #[laravel::input]
@@ -67,11 +67,8 @@ pub async fn store(
     // Mention room check over the seeded roster (the roster is the
     // source until DB member queries land); the coordinator is a
     // member of every room, outsiders/unknowns never notify.
-    let mut room_members: Vec<&str> = agents_in_room(&room).iter().map(|a| a.name).collect();
-    if !room_members.contains(&"brainGAS") {
-        room_members.push("brainGAS");
-    }
-    let known_agents: Vec<&str> = AGENTS.iter().map(|a| a.name).collect();
+    let room_members = room_member_names(&room);
+    let known_agents = known_agent_names();
     let mention_bindings: Vec<Value> = bind_mentions(&view.normalized, &room_members, &known_agents)
         .into_iter()
         .map(|(name, binding)| {

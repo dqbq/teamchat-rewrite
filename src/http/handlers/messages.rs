@@ -12,10 +12,11 @@ use laravel::model::create;
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
+use crate::domain::mention::bind_mentions;
 use crate::domain::posting::{PostingRequest, decide};
 use crate::domain::room::SEEDED_ROOMS;
 use crate::domain::session_token;
-use crate::domain::roster::{AGENTS, is_known_room};
+use crate::domain::roster::{AGENTS, is_known_room, known_agent_names, room_member_names};
 use crate::models::{Agent, Message, Room};
 
 pub async fn index(
@@ -159,6 +160,28 @@ pub async fn store(
         body: input.body.as_str(),
     })
     .await?;
+    // Same binding the composer preview promised: members notify,
+    // outsiders and unknowns are recorded as text only.
+    let bound = bind_mentions(
+        &input.body,
+        &room_member_names(&room),
+        &known_agent_names(),
+    );
+    let mention_bindings: Vec<Value> = bound
+        .iter()
+        .map(|(name, binding)| {
+            json!({
+                "name": name,
+                "binding": binding.name(),
+                "notify": binding.notifies(),
+            })
+        })
+        .collect();
+    let mentions_notify: Vec<String> = bound
+        .iter()
+        .filter(|(_, binding)| binding.notifies())
+        .map(|(name, _)| name.clone())
+        .collect();
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -166,6 +189,8 @@ pub async fn store(
             "room": room,
             "agent": agent_row.name,
             "owner_order": allowed.owner_order,
+            "mention_bindings": mention_bindings,
+            "mentions_notify": mentions_notify,
         })),
     ))
 }
