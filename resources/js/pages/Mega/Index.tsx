@@ -355,6 +355,17 @@ type RetentionWeeksOfYear = {
   };
 };
 
+type RetentionDaysOfYear = {
+  days_of_year?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_day?: string | null;
+    rows?: { day: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -488,6 +499,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [weeksOfYearBusy, setWeeksOfYearBusy] = useState(false);
   const [windows, setWindows] = useState<RetentionWindows | null>(null);
   const [windowsBusy, setWindowsBusy] = useState(false);
+  const [daysOfYear, setDaysOfYear] = useState<RetentionDaysOfYear | null>(null);
+  const [daysOfYearBusy, setDaysOfYearBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -527,6 +540,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setWeeksOfMonth(null);
         setWeeksOfYear(null);
         setWindows(null);
+        setDaysOfYear(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -952,6 +966,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.windows?.summary ?? 'Retention windows judged. Nothing deleted.');
   }
 
+  async function daysOfYearRetention() {
+    if (!session || daysOfYearBusy) return;
+    setDaysOfYearBusy(true);
+    const result = await postOwnerJson<RetentionDaysOfYear>('/api/owner/retention/days-of-year', session, {});
+    setDaysOfYearBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setDaysOfYear(result.data);
+    setStatus(result.data.days_of_year?.summary ?? 'Retention days-of-year judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -983,6 +1010,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setWeeksOfMonth(null);
         setWeeksOfYear(null);
         setWindows(null);
+        setDaysOfYear(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1736,6 +1764,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {windows.windows.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.window}>{r.window}: {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void daysOfYearRetention(); }}
+            >
+              <button type="submit" disabled={daysOfYearBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {daysOfYearBusy ? 'Judging…' : 'By day-of-year'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC calendar days create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {daysOfYear?.days_of_year ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{daysOfYear.days_of_year.summary ?? 'Days-of-year judged.'}</p>
+                {daysOfYear.days_of_year.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {daysOfYear.days_of_year.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.day}>{r.day} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
