@@ -69,7 +69,7 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 .cloned()
                 .unwrap_or_default(),
             body: m.body.clone(),
-            posted_at_secs: retention::parse_posted_at(&format!("{:?}", m.created_at)),
+            posted_at_secs: retention::parse_posted_at(&format!("{:?}", m.created_at)).unwrap_or(0),
         })
         .collect();
     let listing = pin::listing(pinned);
