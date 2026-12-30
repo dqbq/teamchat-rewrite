@@ -129,6 +129,7 @@ pub async fn store(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             agent_id: agent_row.id,
             reply_to_id,
             body: planned.row.body.as_str(),
+            pinned: false,
         })
         .await?;
         id_map.insert(planned.row.old_id, message.id);
