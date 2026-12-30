@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod member;
+pub mod mention;
 pub mod message;
 pub mod owner;
 pub mod pagination;
