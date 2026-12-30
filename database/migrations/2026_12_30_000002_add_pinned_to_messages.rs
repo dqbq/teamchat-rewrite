@@ -7,7 +7,7 @@ use laravel::db::Transaction;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
-        .table("messages", |table| {
+        .alter("messages", |table| {
             table.boolean("pinned").default(false);
         })
         .await
