@@ -278,6 +278,17 @@ type RetentionSeasons = {
   };
 };
 
+type RetentionCenturies = {
+  centuries?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_century?: string | null;
+    rows?: { century: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -371,6 +382,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [halvesBusy, setHalvesBusy] = useState(false);
   const [seasons, setSeasons] = useState<RetentionSeasons | null>(null);
   const [seasonsBusy, setSeasonsBusy] = useState(false);
+  const [centuries, setCenturies] = useState<RetentionCenturies | null>(null);
+  const [centuriesBusy, setCenturiesBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -401,6 +414,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setDecades(null);
         setHalves(null);
         setSeasons(null);
+        setCenturies(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -708,6 +722,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.seasons?.summary ?? 'Retention seasons judged. Nothing deleted.');
   }
 
+  async function centuriesRetention() {
+    if (!session || centuriesBusy) return;
+    setCenturiesBusy(true);
+    const result = await postOwnerJson<RetentionCenturies>('/api/owner/retention/centuries', session, {});
+    setCenturiesBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setCenturies(result.data);
+    setStatus(result.data.centuries?.summary ?? 'Retention centuries judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -730,6 +757,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setDecades(null);
         setHalves(null);
         setSeasons(null);
+        setCenturies(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1294,6 +1322,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {seasons.seasons.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.season}>{r.season} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void centuriesRetention(); }}
+            >
+              <button type="submit" disabled={centuriesBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {centuriesBusy ? 'Judging…' : 'By century'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC centuries create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {centuries?.centuries ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{centuries.centuries.summary ?? 'Centuries judged.'}</p>
+                {centuries.centuries.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {centuries.centuries.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.century}>{r.century} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
