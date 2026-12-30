@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod composer;
 pub mod legacy_import;
+pub mod mega;
 pub mod messages;
 pub mod owner_session;
 pub mod rooms;

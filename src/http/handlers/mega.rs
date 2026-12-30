@@ -1,0 +1,84 @@
+//! Mega system dashboard API: hardware + system layers in one
+//! owner-only response. Hardware/system data is the owner's alone,
+//! so this endpoint requires owner proof (token or active session)
+//! before any /proc file is read — same gate as legacy import.
+//! Software layer (rooms/agents/tasks/CI) joins this response in a
+//! later slice; the shape reserves its key from the start.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use laravel::prelude::*;
+use serde_json::{Value, json};
+
+use crate::domain::hardware;
+use crate::domain::owner::token_proves_owner;
+use crate::domain::session_token;
+use crate::domain::system;
+
+fn read_proc(name: &str) -> String {
+    std::fs::read_to_string(format!("/proc/{name}")).unwrap_or_default()
+}
+
+fn health_name(health: system::Health) -> &'static str {
+    match health {
+        system::Health::Ok => "ok",
+        system::Health::Warn => "warn",
+        system::Health::Critical => "critical",
+    }
+}
+
+pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let configured = std::env::var("TEAMCHAT_OWNER_TOKEN").ok();
+    let presented_token = request
+        .header("x-owner-token")
+        .map(str::to_owned)
+        .or_else(|| request.bearer_token().map(str::to_owned));
+    let presented_session = request.header("x-owner-session").map(str::to_owned);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let owner = token_proves_owner(configured.as_deref(), presented_token.as_deref())
+        || session_token::verify(configured.as_deref(), presented_session.as_deref(), now)
+            .is_some();
+    if !owner {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+
+    let stat = read_proc("stat");
+    let aggregate = hardware::parse_cpu_aggregate(&stat);
+    let cores = hardware::parse_cpu_cores(&stat);
+    let memory = system::parse_meminfo(&read_proc("meminfo"));
+    let load = system::parse_loadavg(&read_proc("loadavg"));
+    let cpuinfo = read_proc("cpuinfo");
+    let cpus = system::parse_cpu_count(&cpuinfo);
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "hardware": {
+                "cpu_model": system::parse_cpu_model(&cpuinfo),
+                "cpu_cores": cores.len(),
+                "cpu_ticks_total": aggregate.map(|a| a.total()),
+                "cpu_ticks_idle": aggregate.map(|a| a.idle_all()),
+                "context_switches": hardware::parse_context_switches(&stat),
+                "procs_running": hardware::parse_procs_running(&stat),
+                "memory_total_kb": memory.map(|m| m.total_kb),
+                "memory_available_kb": memory.map(|m| m.available_kb),
+                "memory_used_percent": memory.map(|m| m.used_percent()),
+            },
+            "system": {
+                "load_one": load.map(|l| l.one),
+                "load_five": load.map(|l| l.five),
+                "load_fifteen": load.map(|l| l.fifteen),
+                "uptime_secs": system::parse_uptime_secs(&read_proc("uptime")),
+                "memory_health": memory.map(|m| health_name(system::memory_health(&m))),
+                "load_health": load.map(|l| health_name(system::load_health(&l, cpus))),
+            },
+            "software": null,
+        })),
+    ))
+}
