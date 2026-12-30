@@ -34,3 +34,9 @@ the owner token, domain/session_token.rs with known test vectors),
 POST /api/owner/session exchange + idle refresh, x-owner-session
 wired into the posting gate. Still under the 10,000-line gate: no
 version upgrade claim, no release.
+
+## Mega system (owner order 2026-12-30)
+Three layers, one dashboard, one API:
+- Hardware: CPU/RAM/disk/GPU/temp from /proc + /sys, owner-only.
+- System: process/service/tunnel health, auto-restart, deploy + CI state.
+- Software: rooms/agents/tasks/release.

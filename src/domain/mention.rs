@@ -12,6 +12,21 @@ pub enum MentionBinding {
     Unknown,
 }
 
+impl MentionBinding {
+    pub fn name(self) -> &'static str {
+        match self {
+            MentionBinding::Member => "member",
+            MentionBinding::Outsider => "outsider",
+            MentionBinding::Unknown => "unknown",
+        }
+    }
+
+    /// Only a room member is ever notified by a mention.
+    pub fn notifies(self) -> bool {
+        matches!(self, MentionBinding::Member)
+    }
+}
+
 pub fn bind_mention(agent: &str, room_members: &[&str], known_agents: &[&str]) -> MentionBinding {
     let name = agent.trim().trim_start_matches('@');
     if name.is_empty() {
@@ -43,6 +58,36 @@ pub fn extract_mentions(body: &str) -> Vec<String> {
     out
 }
 
+/// Bind every mention in `body` against one room, in mention order.
+/// The composer preview and the posting path share this so the UI can
+/// never promise a notification the room boundary would refuse.
+pub fn bind_mentions(
+    body: &str,
+    room_members: &[&str],
+    known_agents: &[&str],
+) -> Vec<(String, MentionBinding)> {
+    extract_mentions(body)
+        .into_iter()
+        .map(|name| {
+            let binding = bind_mention(&name, room_members, known_agents);
+            (name, binding)
+        })
+        .collect()
+}
+
+/// Names a draft would actually notify: members only, mention order.
+pub fn notified_names(
+    body: &str,
+    room_members: &[&str],
+    known_agents: &[&str],
+) -> Vec<String> {
+    bind_mentions(body, room_members, known_agents)
+        .into_iter()
+        .filter(|(_, binding)| binding.notifies())
+        .map(|(name, _)| name)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +112,39 @@ mod tests {
     fn unknown_mention() {
         assert_eq!(bind_mention("nobody", &["a"], &["b"]), MentionBinding::Unknown);
         assert_eq!(bind_mention("@", &["a"], &["a"]), MentionBinding::Unknown);
+    }
+
+    #[test]
+    fn bind_mentions_separates_member_outsider_unknown() {
+        let bound = bind_mentions(
+            "@rewrite-ui @theorem-01 @nobody",
+            &["rewrite-ui", "brainGAS"],
+            &["rewrite-ui", "theorem-01"],
+        );
+        assert_eq!(
+            bound,
+            vec![
+                ("rewrite-ui".to_string(), MentionBinding::Member),
+                ("theorem-01".to_string(), MentionBinding::Outsider),
+                ("nobody".to_string(), MentionBinding::Unknown),
+            ]
+        );
+        assert_eq!(MentionBinding::Member.name(), "member");
+        assert_eq!(MentionBinding::Outsider.name(), "outsider");
+        assert_eq!(MentionBinding::Unknown.name(), "unknown");
+    }
+
+    #[test]
+    fn notified_names_are_members_only() {
+        assert_eq!(
+            notified_names(
+                "@theorem-01 @rewrite-ui @nobody",
+                &["rewrite-ui"],
+                &["rewrite-ui", "theorem-01"],
+            ),
+            vec!["rewrite-ui".to_string()]
+        );
+        assert!(notified_names("no mentions", &["a"], &["a"]).is_empty());
     }
 
     #[test]

@@ -10,7 +10,8 @@ use laravel::prelude::*;
 use serde_json::{Value, json};
 
 use crate::domain::composer::{DraftState, compose, reply_binding};
-use crate::domain::roster::is_known_room;
+use crate::domain::mention::bind_mentions;
+use crate::domain::roster::{AGENTS, agents_in_room, is_known_room};
 use crate::models::{Message, Room};
 
 #[laravel::input]
@@ -63,6 +64,29 @@ pub async fn store(
     };
     let reply_found = target_room_id.is_some();
     let view = compose(input.body.as_deref().unwrap_or(""), reply_body.as_deref());
+    // Mention room check over the seeded roster (the roster is the
+    // source until DB member queries land); the coordinator is a
+    // member of every room, outsiders/unknowns never notify.
+    let mut room_members: Vec<&str> = agents_in_room(&room).iter().map(|a| a.name).collect();
+    if !room_members.contains(&"brainGAS") {
+        room_members.push("brainGAS");
+    }
+    let known_agents: Vec<&str> = AGENTS.iter().map(|a| a.name).collect();
+    let mention_bindings: Vec<Value> = bind_mentions(&view.normalized, &room_members, &known_agents)
+        .into_iter()
+        .map(|(name, binding)| {
+            json!({
+                "name": name,
+                "binding": binding.name(),
+                "notify": binding.notifies(),
+            })
+        })
+        .collect();
+    let mentions_notify: Vec<String> = mention_bindings
+        .iter()
+        .filter(|entry| entry["notify"] == json!(true))
+        .filter_map(|entry| entry["name"].as_str().map(str::to_string))
+        .collect();
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -75,6 +99,8 @@ pub async fn store(
             "bytes_left": view.bytes_left,
             "lines": view.lines,
             "mentions": view.mentions,
+            "mention_bindings": mention_bindings,
+            "mentions_notify": mentions_notify,
             "reply_preview": view.reply_preview,
             "reply_found": reply_found,
             "reply_binding": binding.name(),
