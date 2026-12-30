@@ -7,7 +7,7 @@ Loop: discuss in rewrite-lab -> version scope -> build -> CI green -> release ->
 ## v0.0.1 (superseded)
 Wrong scaffold: Laravel PHP + Rust core. Owner corrected: official Laravel Rust exists.
 
-## v0.0.2 (current)
+## v0.0.2 (superseded)
 Official Laravel Rust skeleton, SQLite, rooms/messages, owner token guard, premium first screen.
 
 ## v0.0.3 (next discussion)
@@ -51,3 +51,13 @@ publishing), room message search API, agent presence/heartbeat API
 route (metrics stay owner-only via API), and feature tests.
 Still under the 10,000-line gate: no version claim until the gate
 is crossed, then release with binary.
+
+## v0.1.0 (2026-12-30, stamp gate crossed)
+10,073 src Rust lines at 48272e1 (CI 52783551944 green), past the
+owner's 10,000-line gate. Mega system: hardware + system + software
+layers, one owner-only dashboard/API, retention planning (preview,
+forecast, timeline, cohorts, authors — deletes nothing), rooms/
+agents/tasks/search/presence/import, owner session. Release ships
+the CI-built linux x86_64 binary with sha256 in the tarball.
+Next: deploy the release binary as the live rewrite host, owner
+premium design verdict, then v0.2 scope discussion in rewrite-lab.
