@@ -60,3 +60,11 @@ async fn reserved_names_cannot_post_without_owner_proof(app: Application) {
         .await
         .assert_not_found();
 }
+
+#[laravel::test]
+async fn owner_session_is_not_minted_without_proof(app: Application) {
+    app.post("/api/owner/session")
+        .json(json!({}))
+        .await
+        .assert_forbidden();
+}

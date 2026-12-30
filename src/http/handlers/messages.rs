@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::domain::posting::{PostingRequest, decide};
 use crate::domain::room::SEEDED_ROOMS;
+use crate::domain::session_token;
 use crate::domain::roster::{AGENTS, is_known_room};
 use crate::models::{Agent, Message, Room};
 
@@ -96,6 +97,7 @@ pub async fn store(
         .header("x-owner-token")
         .map(str::to_owned)
         .or_else(|| request.bearer_token().map(str::to_owned));
+    let presented_session = request.header("x-owner-session").map(str::to_owned);
     let input: NewMessage = request.parse()?;
     let configured = std::env::var("TEAMCHAT_OWNER_TOKEN").ok();
     let room_row = Room::first_where(Room::name.eq(room.as_str())).await?;
@@ -122,13 +124,18 @@ pub async fn store(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let session = session_token::verify(
+        configured.as_deref(),
+        presented_session.as_deref(),
+        now,
+    );
     let decision = decide(&PostingRequest {
         room: &room,
         agent: &input.agent,
         body: &input.body,
         configured_token: configured.as_deref(),
         presented_token: presented.as_deref(),
-        session: None,
+        session,
         now,
         reply,
     });

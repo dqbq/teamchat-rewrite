@@ -27,3 +27,10 @@ Seed plan + idempotent seeder (rooms/agents/memberships/tasks),
 DB-backed GET /api/rooms/{room}/messages (honest empty on fresh DB),
 POST through posting::decide (reserved names need owner token proof).
 Still under the 10,000-line gate: no version upgrade claim, no release.
+
+## Slice 2026-12-30 12:03 (brainGAS, 20 personas)
+Owner session execution: signed session tokens (HMAC-SHA256 keyed by
+the owner token, domain/session_token.rs with known test vectors),
+POST /api/owner/session exchange + idle refresh, x-owner-session
+wired into the posting gate. Still under the 10,000-line gate: no
+version upgrade claim, no release.
