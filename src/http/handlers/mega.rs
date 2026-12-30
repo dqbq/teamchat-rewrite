@@ -19,7 +19,9 @@ use crate::domain::history;
 use crate::domain::hardware;
 use crate::domain::io;
 use crate::domain::owner::token_proves_owner;
+use crate::domain::pin::{self, PinnedRow};
 use crate::domain::session_token;
+use crate::models::{Message, Room};
 use crate::domain::software;
 use crate::domain::system;
 use crate::domain::thresholds;
@@ -276,6 +278,32 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             json!({ "room": name, "agents": agents, "tasks": tasks })
         })
         .collect();
+    // Pinned totals from the live store, same rows the
+    // owner-only /owner/pinned listing judges; counts only,
+    // no bodies on the mega payload.
+    let pinned_messages = Message::query()
+        .order_by(Message::id)
+        .limit(10_000)
+        .get()
+        .await?;
+    let mega_rooms = Room::query().get().await?;
+    let mega_room_names: std::collections::HashMap<u64, String> =
+        mega_rooms.into_iter().map(|r| (r.id, r.name)).collect();
+    let pinned_rows: Vec<PinnedRow> = pinned_messages
+        .iter()
+        .filter(|m| m.pinned)
+        .map(|m| PinnedRow {
+            id: m.id as i64,
+            room: mega_room_names
+                .get(&m.room_id)
+                .cloned()
+                .unwrap_or_else(|| format!("room-{}", m.room_id)),
+            agent_name: String::new(),
+            body: String::new(),
+            posted_at_secs: 0,
+        })
+        .collect();
+    let pin_counts = pin::counts(&pinned_rows);
 
     Ok((
         StatusCode::OK,
@@ -371,6 +399,11 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                     "run_id": ci_state.run_id,
                 },
                 "room_rows": room_rows,
+                "pinned_total": pin_counts.total,
+                "pinned_summary": pin_counts.summary_line(),
+                "pinned_by_room": pin_counts.by_room.iter().map(|(room, count)| {
+                    json!({ "room": room, "count": count })
+                }).collect::<Vec<_>>(),
             },
         })),
     ))

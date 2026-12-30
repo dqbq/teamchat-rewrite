@@ -118,6 +118,210 @@ pub fn preview(body: &str) -> String {
     format!("{}…", kept.trim_end())
 }
 
+/// Counts over a pinned set: where the owner's kept
+/// decisions live, who wrote them, and the id span.
+/// Sorted by count descending, then name, so the dashboard
+/// order is stable between reads of the same store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinCounts {
+    pub total: usize,
+    pub by_room: Vec<(String, usize)>,
+    pub by_agent: Vec<(String, usize)>,
+    pub newest_id: Option<i64>,
+    pub oldest_id: Option<i64>,
+}
+
+fn tally<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for key in keys {
+        if let Some(entry) = counts.iter_mut().find(|(name, _)| name == key) {
+            entry.1 += 1;
+        } else {
+            counts.push((key.to_string(), 1));
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts
+}
+
+/// Judge counts from pinned rows in any order. Empty agent
+/// names (a row whose agent left the roster) tally under
+/// "unknown" instead of vanishing from the totals.
+pub fn counts(rows: &[PinnedRow]) -> PinCounts {
+    PinCounts {
+        total: rows.len(),
+        by_room: tally(rows.iter().map(|r| r.room.as_str())),
+        by_agent: tally(rows.iter().map(|r| {
+            if r.agent_name.is_empty() {
+                "unknown"
+            } else {
+                r.agent_name.as_str()
+            }
+        })),
+        newest_id: rows.iter().map(|r| r.id).max(),
+        oldest_id: rows.iter().map(|r| r.id).min(),
+    }
+}
+
+impl PinCounts {
+    /// One-line counts summary for the mega dashboard:
+    /// total plus the room holding the most pins.
+    pub fn summary_line(&self) -> String {
+        match self.by_room.first() {
+            None => "no pinned messages".to_string(),
+            Some((room, _)) if self.by_room.len() == 1 => {
+                format!("{} pinned, all in {}", self.total, room)
+            }
+            Some((room, count)) => format!(
+                "{} pinned across {} rooms, most in {} ({})",
+                self.total,
+                self.by_room.len(),
+                room,
+                count
+            ),
+        }
+    }
+}
+
+/// Age bucket for a pin, judged against `now_secs`.
+/// Unknown age (posted_at_secs <= 0, the store could not
+/// date the row) is its own bucket, never "fresh".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinAge {
+    Unknown,
+    Today,
+    ThisWeek,
+    ThisMonth,
+    Older,
+}
+
+impl PinAge {
+    pub fn label(self) -> &'static str {
+        match self {
+            PinAge::Unknown => "unknown_age",
+            PinAge::Today => "today",
+            PinAge::ThisWeek => "this_week",
+            PinAge::ThisMonth => "this_month",
+            PinAge::Older => "older",
+        }
+    }
+}
+
+pub const DAY_SECS: i64 = 86_400;
+
+pub fn age_bucket(posted_at_secs: i64, now_secs: i64) -> PinAge {
+    if posted_at_secs <= 0 || now_secs <= 0 {
+        return PinAge::Unknown;
+    }
+    let age = now_secs.saturating_sub(posted_at_secs);
+    if age < DAY_SECS {
+        PinAge::Today
+    } else if age < 7 * DAY_SECS {
+        PinAge::ThisWeek
+    } else if age < 30 * DAY_SECS {
+        PinAge::ThisMonth
+    } else {
+        PinAge::Older
+    }
+}
+
+/// Age tally in fixed bucket order, zero buckets kept so
+/// the dashboard shape never changes between reads.
+pub fn age_counts(rows: &[PinnedRow], now_secs: i64) -> Vec<(&'static str, usize)> {
+    let order = [
+        PinAge::Today,
+        PinAge::ThisWeek,
+        PinAge::ThisMonth,
+        PinAge::Older,
+        PinAge::Unknown,
+    ];
+    order
+        .iter()
+        .map(|bucket| {
+            (
+                bucket.label(),
+                rows.iter()
+                    .filter(|r| age_bucket(r.posted_at_secs, now_secs) == *bucket)
+                    .count(),
+            )
+        })
+        .collect()
+}
+
+/// A filter over pinned rows: room and agent match exactly
+/// (case-insensitive), query is a case-insensitive substring
+/// of the body. Empty fields match everything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinFilter {
+    pub room: String,
+    pub agent: String,
+    pub query: String,
+}
+
+impl PinFilter {
+    pub fn is_empty(&self) -> bool {
+        self.room.is_empty() && self.agent.is_empty() && self.query.is_empty()
+    }
+
+    pub fn matches(&self, row: &PinnedRow) -> bool {
+        if !self.room.is_empty() && !row.room.eq_ignore_ascii_case(&self.room) {
+            return false;
+        }
+        if !self.agent.is_empty() && !row.agent_name.eq_ignore_ascii_case(&self.agent) {
+            return false;
+        }
+        if !self.query.is_empty()
+            && !row
+                .body
+                .to_lowercase()
+                .contains(&self.query.to_lowercase())
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Filter then judge a listing, so cap/truncation honesty
+/// applies to the filtered set the owner actually asked for.
+pub fn filtered_listing(rows: Vec<PinnedRow>, filter: &PinFilter) -> PinListing {
+    listing(rows.into_iter().filter(|r| filter.matches(r)).collect())
+}
+
+/// One page of a judged listing, with honest navigation
+/// facts. Offset past the end is an empty page, not an
+/// error; limit clamps to 1..=PIN_LIST_CAP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinPage {
+    pub rows: Vec<PinnedRow>,
+    pub offset: usize,
+    pub limit: usize,
+    pub total: usize,
+    pub has_more: bool,
+    pub next_offset: Option<usize>,
+}
+
+pub fn page(listing: &PinListing, offset: usize, limit: usize) -> PinPage {
+    let limit = limit.clamp(1, PIN_LIST_CAP);
+    let rows: Vec<PinnedRow> = listing
+        .rows
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .cloned()
+        .collect();
+    let consumed = offset.saturating_add(rows.len());
+    let has_more = consumed < listing.rows.len();
+    PinPage {
+        rows,
+        offset,
+        limit,
+        total: listing.total_pinned,
+        has_more,
+        next_offset: if has_more { Some(consumed) } else { None },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +390,89 @@ mod tests {
         let shown = preview(&body);
         assert!(shown.chars().count() <= PIN_PREVIEW_CHARS + 1);
         assert!(shown.starts_with("সিদ্ধান্ত"));
+    }
+
+    #[test]
+    fn counts_tally_rooms_agents_and_span() {
+        let mut anon = row(4, "agi-lab", 400);
+        anon.agent_name = String::new();
+        let judged = counts(&[
+            row(1, "agi-lab", 100),
+            row(2, "upgrade-lab", 200),
+            row(3, "agi-lab", 300),
+            anon,
+        ]);
+        assert_eq!(judged.total, 4);
+        assert_eq!(
+            judged.by_room,
+            vec![("agi-lab".to_string(), 3), ("upgrade-lab".to_string(), 1)]
+        );
+        assert_eq!(judged.by_agent[0], ("theorem-85".to_string(), 3));
+        assert_eq!(judged.by_agent[1], ("unknown".to_string(), 1));
+        assert_eq!(judged.newest_id, Some(4));
+        assert_eq!(judged.oldest_id, Some(1));
+        assert!(judged.summary_line().contains("most in agi-lab (3)"));
+        assert_eq!(counts(&[]).summary_line(), "no pinned messages");
+    }
+
+    #[test]
+    fn age_buckets_are_honest_about_unknown() {
+        let now = 100 * DAY_SECS;
+        assert_eq!(age_bucket(0, now), PinAge::Unknown);
+        assert_eq!(age_bucket(now - 60, now), PinAge::Today);
+        assert_eq!(age_bucket(now - 3 * DAY_SECS, now), PinAge::ThisWeek);
+        assert_eq!(age_bucket(now - 20 * DAY_SECS, now), PinAge::ThisMonth);
+        assert_eq!(age_bucket(now - 90 * DAY_SECS, now), PinAge::Older);
+        let rows = vec![row(1, "agi-lab", now - 60), row(2, "agi-lab", 0)];
+        let tally = age_counts(&rows, now);
+        assert_eq!(tally.len(), 5);
+        assert_eq!(tally[0], ("today", 1));
+        assert_eq!(tally[4], ("unknown_age", 1));
+    }
+
+    #[test]
+    fn filter_matches_room_agent_and_query() {
+        let rows = vec![
+            row(1, "agi-lab", 100),
+            row(2, "upgrade-lab", 200),
+            row(3, "agi-lab", 300),
+        ];
+        let by_room = PinFilter {
+            room: "AGI-LAB".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(filtered_listing(rows.clone(), &by_room).total_pinned, 2);
+        let by_query = PinFilter {
+            query: "DECISION 2".to_string(),
+            ..Default::default()
+        };
+        let hit = filtered_listing(rows.clone(), &by_query);
+        assert_eq!(hit.rows.len(), 1);
+        assert_eq!(hit.rows[0].id, 2);
+        assert!(PinFilter::default().is_empty());
+        assert_eq!(
+            filtered_listing(rows, &PinFilter::default()).total_pinned,
+            3
+        );
+    }
+
+    #[test]
+    fn page_navigation_is_honest() {
+        let rows: Vec<PinnedRow> = (1..=5).map(|i| row(i, "agi-lab", i * 100)).collect();
+        let judged = listing(rows);
+        let first = page(&judged, 0, 2);
+        assert_eq!(first.rows.len(), 2);
+        assert!(first.has_more);
+        assert_eq!(first.next_offset, Some(2));
+        assert_eq!(first.total, 5);
+        let last = page(&judged, 4, 2);
+        assert_eq!(last.rows.len(), 1);
+        assert!(!last.has_more);
+        assert_eq!(last.next_offset, None);
+        let past = page(&judged, 99, 2);
+        assert!(past.rows.is_empty());
+        assert!(!past.has_more);
+        assert_eq!(page(&judged, 0, 0).limit, 1);
+        assert_eq!(page(&judged, 0, 10_000).limit, PIN_LIST_CAP);
     }
 }

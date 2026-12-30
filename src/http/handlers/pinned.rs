@@ -72,6 +72,8 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             posted_at_secs: retention::parse_posted_at(&format!("{:?}", m.created_at)).unwrap_or(0),
         })
         .collect();
+    let pin_counts = pin::counts(&pinned);
+    let age_tally = pin::age_counts(&pinned, now);
     let listing = pin::listing(pinned);
     let rows: Vec<Value> = listing
         .rows
@@ -95,6 +97,21 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             "truncated": listing.truncated,
             "summary": listing.summary_line(),
             "rooms_with_pins": listing.rooms_with_pins(),
+            "counts": {
+                "total": pin_counts.total,
+                "summary": pin_counts.summary_line(),
+                "by_room": pin_counts.by_room.iter().map(|(room, count)| {
+                    json!({ "room": room, "count": count })
+                }).collect::<Vec<_>>(),
+                "by_agent": pin_counts.by_agent.iter().map(|(agent, count)| {
+                    json!({ "agent": agent, "count": count })
+                }).collect::<Vec<_>>(),
+                "newest_id": pin_counts.newest_id,
+                "oldest_id": pin_counts.oldest_id,
+            },
+            "age_counts": age_tally.iter().map(|(bucket, count)| {
+                json!({ "bucket": bucket, "count": count })
+            }).collect::<Vec<_>>(),
             "pinned": rows,
         })),
     ))

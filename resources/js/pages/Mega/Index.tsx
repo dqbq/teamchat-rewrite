@@ -51,6 +51,8 @@ type Mega = {
     line_gate_percent?: number | null; version_claim_allowed?: boolean;
     ci?: { label?: string; sha?: string | null; run_id?: number | null; green?: boolean };
     room_rows?: { room: string; agents: number; tasks: number }[];
+    pinned_total?: number; pinned_summary?: string;
+    pinned_by_room?: { room: string; count: number }[];
   };
   alerts?: {
     summary?: string;
@@ -81,6 +83,21 @@ type Retention = {
     room: string; total?: number; keep?: number; archive?: number;
     purge_candidates?: number; summary?: string;
   }[];
+};
+
+type Pinned = {
+  total_pinned?: number;
+  truncated?: boolean;
+  summary?: string;
+  rooms_with_pins?: string[];
+  counts?: {
+    total?: number;
+    summary?: string;
+    by_room?: { room: string; count: number }[];
+    by_agent?: { agent: string; count: number }[];
+  };
+  age_counts?: { bucket: string; count: number }[];
+  pinned?: { id: number; room: string; agent: string; preview: string }[];
 };
 
 function Layer({ title, children }: { title: string; children: React.ReactNode }) {
@@ -123,6 +140,7 @@ function uptime(secs: number | null | undefined): string {
 export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [mega, setMega] = useState<Mega | null>(initialMega ?? null);
   const [retention, setRetention] = useState<Retention | null>(null);
+  const [pinned, setPinned] = useState<Pinned | null>(null);
   const [session, setSession] = useState<string | null>(null);
   const [token, setToken] = useState('');
   const [status, setStatus] = useState('');
@@ -140,6 +158,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setSession(null);
         setMega(null);
         setRetention(null);
+        setPinned(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -149,6 +168,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setMega(result.data);
     const plan = await fetchOwnerJson<Retention>('/api/owner/retention', activeSession);
     setRetention(plan.ok ? plan.data : null);
+    const pins = await fetchOwnerJson<Pinned>('/api/owner/pinned', activeSession);
+    setPinned(pins.ok ? pins.data : null);
     setStatus('Mega numbers are live from this machine.');
   }
 
@@ -181,6 +202,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setSession(null);
     setMega(null);
     setRetention(null);
+    setPinned(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -269,6 +291,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                 {mega.software?.line_gate_percent != null ? ` (${mega.software.line_gate_percent.toFixed(1)}%)` : ''}
               </p>
               <p>Version claim {mega.software?.version_claim_allowed ? 'allowed by gate' : 'not yet — gate first'}</p>
+              <p>Pinned {mega.software?.pinned_summary ?? 'unknown'}</p>
               <p>CI {ci?.label ?? 'unknown'}{ci?.green && ci.run_id ? ` · run ${ci.run_id}` : ''}</p>
               {ci?.sha ? <p className="truncate font-mono text-xs">{ci.sha}</p> : null}
             </Layer>
@@ -333,6 +356,31 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
           </section>
         ) : null}
 
+
+        {pinned ? (
+          <section className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
+            <h2 className="text-sm font-medium tracking-[0.18em] text-[#7c5cff] uppercase">Pinned decisions</h2>
+            <p className="mt-3 text-sm text-[#c6cdea]">{pinned.counts?.summary ?? pinned.summary ?? 'No pinned summary.'}</p>
+            {pinned.age_counts?.some((a) => a.count > 0) ? (
+              <p className="mt-1 text-sm text-[#9aa5c7]">
+                {pinned.age_counts.filter((a) => a.count > 0).map((a) => `${a.bucket.replaceAll('_', ' ')} ${a.count}`).join(' · ')}
+              </p>
+            ) : null}
+            {pinned.pinned?.length ? (
+              <ul className="mt-3 space-y-2">
+                {pinned.pinned.slice(0, 10).map((pin) => (
+                  <li key={pin.id} className="rounded-xl border border-[#232b4a] px-4 py-3 text-sm">
+                    <span className="font-medium text-[#eef1ff]">#{pin.id} · {pin.room} · {pin.agent || 'unknown'}</span>
+                    <span className="block text-[#c6cdea]">{pin.preview}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-2 text-sm text-[#9aa5c7]">Nothing pinned yet. Pinned decisions stay forever under retention.</p>
+            )}
+            {pinned.truncated ? <p className="mt-2 text-sm text-[#9aa5c7]">Showing the newest pins only; the full count is above.</p> : null}
+          </section>
+        ) : null}
 
         {retention?.plan ? (
           <section className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
