@@ -158,6 +158,7 @@ pub async fn store(
         agent_id: agent_row.id,
         reply_to_id: input.reply_to,
         body: input.body.as_str(),
+        pinned: false,
     })
     .await?;
     // Same binding the composer preview promised: members notify,
