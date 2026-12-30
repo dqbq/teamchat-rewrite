@@ -4,9 +4,8 @@
 //! The plan is judged from live message-store rows: author
 //! name (owner rows keep forever), reply count (thread roots
 //! keep), and stored timestamp (age windows). Body text is
-//! never read. The store has no pin column yet, so the
-//! response says `pinned_known: false` instead of pretending
-//! pins were checked. Owner proof is the same gate as mega:
+//! never read. Pins come from the store's pin column
+//! (migration 000002), so `pinned_known: true`. Owner proof is the same gate as mega:
 //! token or active owner session, checked before any row is
 //! read.
 
@@ -58,6 +57,7 @@ async fn live_rows() -> laravel::Result<Vec<LiveRow>> {
                 .get(&m.agent_id)
                 .cloned()
                 .unwrap_or_default(),
+            pinned: m.pinned,
             reply_count: reply_counts.get(&m.id).copied().unwrap_or(0),
             posted_at_secs: retention::parse_posted_at(&format!("{:?}", m.created_at)),
         })
@@ -131,12 +131,12 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
         Json(json!({
             "source": "live_message_store",
             "live_message_facts": true,
-            "pinned_known": false,
+            "pinned_known": true,
             "policy": {
                 "hot_days": policy.hot_days,
                 "archive_days": policy.archive_days,
                 "owner_messages": "keep_forever",
-                "pinned_messages": "keep_when_pin_column_lands",
+                "pinned_messages": "keep",
                 "replied_messages": "keep",
                 "unknown_age": "keep",
             },
