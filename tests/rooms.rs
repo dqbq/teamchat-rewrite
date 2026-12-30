@@ -21,3 +21,8 @@ async fn agents_and_tasks_pages_render(app: Application) {
     app.get("/agents").await.assert_ok();
     app.get("/tasks").await.assert_ok();
 }
+
+#[laravel::test]
+async fn the_mega_dashboard_page_renders_without_metrics(app: Application) {
+    app.get("/mega").await.assert_ok();
+}

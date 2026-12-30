@@ -8,6 +8,7 @@
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
@@ -316,4 +317,13 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             },
         })),
     ))
+}
+
+/// Mega dashboard page. The shell renders for anyone, but it carries
+/// no metrics: the payload stays behind the owner-only
+/// `/api/owner/mega` gate, so hardware/system data never leaks
+/// through the page props.
+pub async fn page() -> Page {
+    let mega = Value::Null;
+    inertia::render("Mega/Index", props! { mega => mega })
 }

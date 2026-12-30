@@ -40,3 +40,14 @@ Three layers, one dashboard, one API:
 - Hardware: CPU/RAM/disk/GPU/temp from /proc + /sys, owner-only.
 - System: process/service/tunnel health, auto-restart, deploy + CI state.
 - Software: rooms/agents/tasks/release.
+
+## Consolidated push 2026-12-30 (owner #2396/#2397)
+Owner called out small one-slice pushes and no next version yet.
+Answer: consolidated pushes from now on. This push bundles the
+release workflow (tag builds the binary, checksums it, attaches it
+to the GitHub release; dispatch proves the build without
+publishing), room message search API, agent presence/heartbeat API
+(coordinator heartbeat needs owner proof), the /mega dashboard
+route (metrics stay owner-only via API), and feature tests.
+Still under the 10,000-line gate: no version claim until the gate
+is crossed, then release with binary.

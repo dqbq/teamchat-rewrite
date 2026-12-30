@@ -138,3 +138,55 @@ async fn legacy_import_requires_owner_proof(app: Application) {
         .await
         .assert_forbidden();
 }
+
+#[laravel::test]
+async fn room_search_ranks_stored_messages_and_stays_in_room(app: Application) {
+    app.post("/api/rooms/agi-lab/messages")
+        .json(json!({ "agent": "theorem-38", "body": "ci is red" }))
+        .await
+        .assert_created();
+    app.post("/api/rooms/agi-lab/messages")
+        .json(json!({ "agent": "theorem-38", "body": "ci green at last" }))
+        .await
+        .assert_created();
+    app.post("/api/rooms/agi-lab/search")
+        .json(json!({ "query": "ci green" }))
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "room": "agi-lab",
+            "tokens": ["ci", "green"],
+            "hits": [
+                { "id": 2, "agent": "theorem-38", "body": "ci green at last", "reply_to_id": null, "matched": 2 },
+                { "id": 1, "agent": "theorem-38", "body": "ci is red", "reply_to_id": null, "matched": 1 },
+            ],
+        }));
+    app.post("/api/rooms/nope-lab/search")
+        .json(json!({ "query": "ci" }))
+        .await
+        .assert_not_found();
+    app.post("/api/rooms/rewrite-lab/search")
+        .json(json!({ "query": "ci green" }))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "room": "rewrite-lab", "hits": [] }));
+}
+
+#[laravel::test]
+async fn presence_heartbeat_and_coordinator_guard(app: Application) {
+    app.post("/api/agents/theorem-36/heartbeat")
+        .json(json!({}))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "agent": "theorem-36", "presence": "online" }));
+    app.post("/api/agents/nope-99/heartbeat")
+        .json(json!({}))
+        .await
+        .assert_not_found();
+    // Nobody fakes the coordinator being online without owner proof.
+    app.post("/api/agents/brainGAS/heartbeat")
+        .json(json!({}))
+        .await
+        .assert_forbidden();
+    app.get("/api/presence").await.assert_ok();
+}
