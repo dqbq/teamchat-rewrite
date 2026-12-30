@@ -35,3 +35,4 @@ pub mod alerts;
 pub mod digest;
 pub mod export;
 pub mod history;
+pub mod retention;
