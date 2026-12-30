@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn paging_walks_everything_once() {
         let ids: Vec<u64> = (1..=250).collect();
-        let mut seen = Vec::new();
+        let mut seen: Vec<u64> = Vec::new();
         let mut after = 0;
         loop {
             let page = page_ids(&ids, PageRequest::new(Some(after), Some(100)));
