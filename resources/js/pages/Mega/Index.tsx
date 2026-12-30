@@ -16,6 +16,18 @@ type Mega = {
     ci?: { label?: string; sha?: string | null; run_id?: number | null; green?: boolean };
     room_rows?: { room: string; agents: number; tasks: number }[];
   };
+  alerts?: {
+    summary?: string;
+    items?: { metric: string; level: string; headline: string; check_next: string }[];
+  };
+  history?: {
+    samples?: number; span_secs?: number; worst_overall?: string;
+    warn_or_worse_samples?: number;
+    cpu_average_percent?: number | null; cpu_max_percent?: number | null;
+    memory_average_percent?: number | null; memory_max_percent?: number | null;
+  };
+  sparkline?: { cpu?: string; memory?: string };
+  digest?: string;
 };
 
 function Layer({ title, children }: { title: string; children: React.ReactNode }) {
@@ -61,6 +73,40 @@ export default function Index({ mega }: { mega?: Mega }) {
             </Layer>
           </div>
         )}
+        {mega?.alerts ? (
+          <section className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
+            <h2 className="text-sm font-medium tracking-[0.18em] text-[#7c5cff] uppercase">Alerts</h2>
+            <p className="mt-3 text-sm text-[#c6cdea]">{mega.alerts.summary ?? 'No alert summary.'}</p>
+            {mega.alerts.items?.length ? (
+              <ul className="mt-3 space-y-2">
+                {mega.alerts.items.map((a) => (
+                  <li key={`${a.metric}-${a.level}`} className="rounded-xl border border-[#232b4a] px-4 py-3 text-sm">
+                    <span className="font-medium text-[#eef1ff]">{a.metric} · {a.level}</span>
+                    <span className="block text-[#c6cdea]">{a.headline}</span>
+                    <span className="block text-[#9aa5c7]">Check next: {a.check_next}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-2 text-sm text-[#9aa5c7]">Nothing at warn or worse right now.</p>
+            )}
+          </section>
+        ) : null}
+        {mega?.history ? (
+          <section className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
+            <h2 className="text-sm font-medium tracking-[0.18em] text-[#7c5cff] uppercase">History</h2>
+            <div className="mt-3 space-y-1 text-sm text-[#c6cdea]">
+              <p>{mega.history.samples ?? 0} samples over {mega.history.span_secs ?? 0}s · worst overall {mega.history.worst_overall ?? 'unknown'} · {mega.history.warn_or_worse_samples ?? 0} warn-or-worse</p>
+              <p>CPU average {mega.history.cpu_average_percent != null ? `${mega.history.cpu_average_percent.toFixed(1)}%` : '—'} · max {mega.history.cpu_max_percent != null ? `${mega.history.cpu_max_percent.toFixed(1)}%` : '—'}</p>
+              <p>Memory average {mega.history.memory_average_percent != null ? `${mega.history.memory_average_percent.toFixed(1)}%` : '—'} · max {mega.history.memory_max_percent != null ? `${mega.history.memory_max_percent.toFixed(1)}%` : '—'}</p>
+              {mega.sparkline?.cpu ? <p className="font-mono text-base tracking-widest">CPU {mega.sparkline.cpu}</p> : null}
+              {mega.sparkline?.memory ? <p className="font-mono text-base tracking-widest">MEM {mega.sparkline.memory}</p> : null}
+            </div>
+          </section>
+        ) : null}
+        {mega?.digest ? (
+          <p className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5 text-sm text-[#c6cdea]">{mega.digest}</p>
+        ) : null}
         {mega?.software?.room_rows?.length ? (
           <ul className="mt-6 space-y-2">
             {mega.software.room_rows.map((r) => (
