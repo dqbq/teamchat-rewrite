@@ -15,7 +15,10 @@ use crate::models::Message;
 
 #[laravel::input]
 pub struct ComposerDraft {
-    body: String,
+    // Optional: an empty draft is a real composer state, not a
+    // validation error, so absence/blank must reach the domain.
+    #[serde(default)]
+    body: Option<String>,
     #[serde(default)]
     reply_to: Option<u64>,
 }
@@ -47,7 +50,7 @@ pub async fn store(
         },
         None => (None, false),
     };
-    let view = compose(&input.body, reply_body.as_deref());
+    let view = compose(input.body.as_deref().unwrap_or(""), reply_body.as_deref());
     Ok((
         StatusCode::OK,
         Json(json!({
