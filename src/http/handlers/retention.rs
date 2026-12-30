@@ -1,5 +1,7 @@
 //! Retention plan API: what would leave the hot rooms, and
-//! why — owner-only, read-only, deletes nothing.
+//! why — owner-only, deletes nothing: `index` plans under the
+//! live policy, `preview` judges a proposed policy against
+//! it and returns the delta — still plan only.
 //!
 //! The plan is judged from live message-store rows: author
 //! name (owner rows keep forever), reply count (thread roots
@@ -83,25 +85,29 @@ fn plan_json(planned: &Plan) -> Value {
     })
 }
 
-pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+
+fn owner_proved(request: &Request, now: i64) -> bool {
     let configured = std::env::var("TEAMCHAT_OWNER_TOKEN").ok();
     let presented_token = request
         .header("x-owner-token")
         .map(str::to_owned)
         .or_else(|| request.bearer_token().map(str::to_owned));
     let presented_session = request.header("x-owner-session").map(str::to_owned);
-    let now = SystemTime::now()
+    token_proves_owner(configured.as_deref(), presented_token.as_deref())
+        || session_token::verify(configured.as_deref(), presented_session.as_deref(), now)
+            .is_some()
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let owner = token_proves_owner(configured.as_deref(), presented_token.as_deref())
-        || session_token::verify(
-            configured.as_deref(),
-            presented_session.as_deref(),
-            now,
-        )
-        .is_some();
-    if !owner {
+        .unwrap_or(0)
+}
+
+pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
         return Ok((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "owner proof required" })),
@@ -142,6 +148,68 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             },
             "plan": plan_json(&planned),
             "rooms": rooms,
+        })),
+    ))
+}
+
+#[laravel::input]
+pub struct RetentionPreview {
+    #[serde(default)]
+    hot_days: Option<i64>,
+    #[serde(default)]
+    archive_days: Option<i64>,
+}
+
+/// Judge a proposed retention policy against the live one
+/// over the same rows. Owner proof first, exactly as
+/// `index`; a refused request reads nothing. The reply
+/// carries both plans and the judged delta (newly cold /
+/// newly kept ids, capped like purge ids) and deletes
+/// nothing — applying a policy stays a separate owner act.
+pub async fn preview(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let input: RetentionPreview = request.parse()?;
+    let (proposed_policy, normalised) =
+        retention::preview_policy(input.hot_days, input.archive_days);
+    let baseline_policy = Policy::default();
+    let rows = live_rows().await?;
+    let facts = retention::facts_from_live(&rows);
+    let baseline = retention::plan(&facts, baseline_policy, now);
+    let proposed = retention::plan(&facts, proposed_policy, now);
+    let delta = retention::plan_delta(&baseline, &proposed);
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "normalised": normalised,
+            "baseline_policy": {
+                "hot_days": baseline_policy.hot_days,
+                "archive_days": baseline_policy.archive_days,
+            },
+            "proposed_policy": {
+                "hot_days": proposed_policy.hot_days,
+                "archive_days": proposed_policy.archive_days,
+            },
+            "baseline": plan_json(&baseline),
+            "proposed": plan_json(&proposed),
+            "delta": {
+                "keep_delta": delta.keep_delta,
+                "archive_delta": delta.archive_delta,
+                "purge_delta": delta.purge_delta,
+                "changed": delta.changed,
+                "newly_cold_ids": delta.newly_cold_ids.iter().take(PURGE_ID_CAP).collect::<Vec<_>>(),
+                "newly_cold_truncated": delta.newly_cold_ids.len() > PURGE_ID_CAP,
+                "newly_kept_ids": delta.newly_kept_ids.iter().take(PURGE_ID_CAP).collect::<Vec<_>>(),
+                "newly_kept_truncated": delta.newly_kept_ids.len() > PURGE_ID_CAP,
+                "summary": delta.summary_line(),
+            },
         })),
     ))
 }

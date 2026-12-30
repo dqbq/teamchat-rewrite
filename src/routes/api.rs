@@ -31,6 +31,7 @@ pub fn routes(route: &mut Router) {
     route.post("/owner/session", owner_session::store);
     route.get("/owner/mega", mega::index);
     route.get("/owner/retention", retention::index);
+    route.post("/owner/retention/preview", retention::preview);
     route.get("/owner/pinned", pinned::index);
     route.post("/owner/pinned", pinned::store);
     route.post("/import/legacy", legacy_import::store);

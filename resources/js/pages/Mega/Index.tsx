@@ -101,6 +101,16 @@ type Pinned = {
   pinned?: { id: number; room: string; agent: string; preview: string }[];
 };
 
+type RetentionPreview = {
+  normalised?: boolean;
+  proposed_policy?: { hot_days?: number; archive_days?: number };
+  delta?: {
+    keep_delta?: number; archive_delta?: number; purge_delta?: number;
+    changed?: number; summary?: string;
+    newly_cold_ids?: number[]; newly_kept_ids?: number[];
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -158,6 +168,10 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [loading, setLoading] = useState(false);
   const [pinId, setPinId] = useState('');
   const [pinBusy, setPinBusy] = useState(false);
+  const [hotDays, setHotDays] = useState('');
+  const [archiveDays, setArchiveDays] = useState('');
+  const [preview, setPreview] = useState<RetentionPreview | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -172,6 +186,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setMega(null);
         setRetention(null);
         setPinned(null);
+        setPreview(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -225,6 +240,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setMega(null);
         setRetention(null);
         setPinned(null);
+        setPreview(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -238,12 +254,36 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     await load(session);
   }
 
+
+  async function previewRetention() {
+    if (!session || previewBusy) return;
+    const hot = hotDays.trim() === '' ? null : Number(hotDays);
+    const archive = archiveDays.trim() === '' ? null : Number(archiveDays);
+    if ((hot != null && !Number.isInteger(hot)) || (archive != null && !Number.isInteger(archive))) {
+      setStatus('Retention preview needs whole days, or blank for the live window.');
+      return;
+    }
+    setPreviewBusy(true);
+    const result = await postOwnerJson<RetentionPreview>('/api/owner/retention/preview', session, {
+      hot_days: hot,
+      archive_days: archive,
+    });
+    setPreviewBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setPreview(result.data);
+    setStatus(result.data.delta?.summary ?? 'Retention preview judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
     setMega(null);
     setRetention(null);
     setPinned(null);
+        setPreview(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -473,6 +513,28 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
               {retention.plan.total ?? 0} messages · {retention.plan.keep ?? 0} keep · {retention.plan.archive ?? 0} archive · {retention.plan.purge_candidates ?? 0} purge-candidates
               {retention.plan.cold_percent != null ? ` (${retention.plan.cold_percent.toFixed(1)}% would leave hot rooms)` : ''}
             </p>
+
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void previewRetention(); }}
+            >
+              <label className="sr-only" htmlFor="mega-hot-days">Proposed hot days</label>
+              <input id="mega-hot-days" inputMode="numeric" value={hotDays} onChange={(e) => setHotDays(e.target.value)} placeholder="Hot days" className="w-28 rounded-xl border border-[#232b4a] bg-[#0b0e1a] px-4 py-2 text-sm text-[#eef1ff]" />
+              <label className="sr-only" htmlFor="mega-archive-days">Proposed archive days</label>
+              <input id="mega-archive-days" inputMode="numeric" value={archiveDays} onChange={(e) => setArchiveDays(e.target.value)} placeholder="Archive days" className="w-32 rounded-xl border border-[#232b4a] bg-[#0b0e1a] px-4 py-2 text-sm text-[#eef1ff]" />
+              <button type="submit" disabled={previewBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {previewBusy ? 'Judging…' : 'Preview policy'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Blank keeps the live window. Preview only — deletes nothing.</span>
+            </form>
+            {preview?.delta ? (
+              <p className="mt-3 text-sm text-[#c6cdea]">
+                {preview.delta.summary ?? 'Preview judged.'}
+                {preview.proposed_policy ? ` Judged windows: hot ${preview.proposed_policy.hot_days ?? '—'}d, archive ${preview.proposed_policy.archive_days ?? '—'}d${preview.normalised ? ' (normalised toward keeping)' : ''}.` : ''}
+                {preview.delta.newly_cold_ids?.length ? ` Newly cold: ${preview.delta.newly_cold_ids.slice(0, 10).map((id) => `#${id}`).join(', ')}.` : ''}
+                {preview.delta.newly_kept_ids?.length ? ` Newly kept: ${preview.delta.newly_kept_ids.slice(0, 10).map((id) => `#${id}`).join(', ')}.` : ''}
+              </p>
+            ) : null}
             {retention.plan.reasons?.length ? (
               <ul className="mt-3 space-y-1 text-sm text-[#9aa5c7]">
                 {retention.plan.reasons.filter((r) => r.count > 0).map((r) => (

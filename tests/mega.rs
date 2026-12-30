@@ -33,3 +33,13 @@ async fn mega_page_shell_renders_while_numbers_stay_gated(app: Application) {
     app.get("/mega").await.assert_ok();
     app.get("/api/owner/mega").await.assert_forbidden();
 }
+
+#[laravel::test]
+async fn retention_preview_is_refused_without_owner_proof(app: Application) {
+    // A proposed policy is judged only for the owner: without
+    // proof the preview reads no rows and returns no delta.
+    app.post("/api/owner/retention/preview")
+        .await
+        .assert_forbidden()
+        .assert_json(json!({ "error": "owner proof required" }));
+}

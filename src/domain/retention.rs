@@ -441,6 +441,175 @@ pub fn reason_tallies(planned: &Plan) -> Vec<(Reason, usize)> {
         .collect()
 }
 
+/// Widest hot window a preview may propose: ten years hot is
+/// already "keep everything" for a chat room; wider is a typo,
+/// and a typo must never silently become policy.
+pub const MAX_PREVIEW_HOT_DAYS: i64 = 3_650;
+/// Widest archive window a preview may propose (a century).
+pub const MAX_PREVIEW_ARCHIVE_DAYS: i64 = 36_500;
+
+/// Judge a proposed policy from owner input. Missing fields
+/// fall back to the live defaults, so the owner can move one
+/// window at a time. Out-of-range or inverted windows are
+/// normalised toward keeping more, and the second return says
+/// whether normalisation changed anything — the dashboard
+/// shows the judged windows, never the raw typo.
+pub fn preview_policy(hot_days: Option<i64>, archive_days: Option<i64>) -> (Policy, bool) {
+    let raw_hot = hot_days.unwrap_or(HOT_DAYS);
+    let raw_archive = archive_days.unwrap_or(ARCHIVE_DAYS);
+    let hot = raw_hot.clamp(0, MAX_PREVIEW_HOT_DAYS);
+    let archive = raw_archive.clamp(hot, MAX_PREVIEW_ARCHIVE_DAYS);
+    let policy = Policy::new(hot, archive);
+    let normalised = policy.hot_days != raw_hot || policy.archive_days != raw_archive;
+    (policy, normalised)
+}
+
+/// How a proposed plan differs from the baseline plan over
+/// the same messages. Deltas are proposed minus baseline;
+/// the id lists name exactly which messages would move, so
+/// the owner confirms from rows, not vibes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanDelta {
+    pub keep_delta: i64,
+    pub archive_delta: i64,
+    pub purge_delta: i64,
+    /// Kept under baseline, cold (archive/purge) under proposed.
+    pub newly_cold_ids: Vec<i64>,
+    /// Cold under baseline, kept under proposed.
+    pub newly_kept_ids: Vec<i64>,
+    /// Rows whose fate changed at all, including archive<->purge.
+    pub changed: usize,
+}
+
+impl PlanDelta {
+    pub fn summary_line(&self) -> String {
+        if self.changed == 0 {
+            return "retention preview: proposed policy changes nothing".to_string();
+        }
+        format!(
+            "retention preview: {} messages change fate (keep {:+}, archive {:+}, purge-candidates {:+}; {} newly cold, {} newly kept)",
+            self.changed,
+            self.keep_delta,
+            self.archive_delta,
+            self.purge_delta,
+            self.newly_cold_ids.len(),
+            self.newly_kept_ids.len()
+        )
+    }
+}
+
+/// Compare two plans over the same store. Rows are matched by
+/// message id, not position, so a reordered plan cannot fake
+/// a delta; ids present in only one plan are ignored rather
+/// than counted as moves.
+pub fn plan_delta(baseline: &Plan, proposed: &Plan) -> PlanDelta {
+    use std::collections::HashMap;
+    let before: HashMap<i64, Fate> = baseline.rows.iter().map(|r| (r.id, r.fate)).collect();
+    let mut delta = PlanDelta {
+        keep_delta: proposed.keep as i64 - baseline.keep as i64,
+        archive_delta: proposed.archive as i64 - baseline.archive as i64,
+        purge_delta: proposed.purge_candidates as i64 - baseline.purge_candidates as i64,
+        newly_cold_ids: Vec::new(),
+        newly_kept_ids: Vec::new(),
+        changed: 0,
+    };
+    for row in &proposed.rows {
+        let Some(old) = before.get(&row.id) else { continue };
+        if *old == row.fate {
+            continue;
+        }
+        delta.changed += 1;
+        if *old == Fate::Keep {
+            delta.newly_cold_ids.push(row.id);
+        } else if row.fate == Fate::Keep {
+            delta.newly_kept_ids.push(row.id);
+        }
+    }
+    delta
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn facts(id: i64, age_days: i64) -> MessageFacts {
+        MessageFacts {
+            id,
+            author: Author::Agent,
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: Some(NOW - age_days * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn preview_defaults_match_live_policy() {
+        let (policy, normalised) = preview_policy(None, None);
+        assert_eq!(policy, Policy::default());
+        assert!(!normalised);
+    }
+
+    #[test]
+    fn preview_normalises_typos_toward_keeping() {
+        let (policy, normalised) = preview_policy(Some(-3), Some(2));
+        assert!(normalised);
+        assert_eq!(policy.hot_days, 0);
+        assert_eq!(policy.archive_days, 2);
+        let (wide, wide_normalised) = preview_policy(Some(999_999), Some(999_999));
+        assert!(wide_normalised);
+        assert_eq!(wide.hot_days, MAX_PREVIEW_HOT_DAYS);
+        assert_eq!(wide.archive_days, MAX_PREVIEW_ARCHIVE_DAYS);
+        let (inverted, inv_normalised) = preview_policy(Some(90), Some(30));
+        assert!(inv_normalised);
+        assert_eq!(inverted.archive_days, 90);
+    }
+
+    #[test]
+    fn delta_names_newly_cold_and_kept() {
+        let msgs = [facts(1, 1), facts(2, 30), facts(3, 365)];
+        let baseline = plan(&msgs, Policy::default(), NOW);
+        let (stricter, _) = preview_policy(Some(0), Some(30));
+        let proposed = plan(&msgs, stricter, NOW);
+        let delta = plan_delta(&baseline, &proposed);
+        assert_eq!(delta.newly_cold_ids, vec![1]);
+        assert!(delta.newly_kept_ids.is_empty());
+        assert_eq!(delta.keep_delta, -1);
+        assert!(delta.changed >= 1);
+        assert!(delta.summary_line().contains("newly cold"));
+        let (looser, _) = preview_policy(Some(400), Some(400));
+        let relaxed = plan(&msgs, looser, NOW);
+        let back = plan_delta(&baseline, &relaxed);
+        assert_eq!(back.newly_kept_ids, vec![2, 3]);
+        assert_eq!(back.keep_delta, 2);
+    }
+
+    #[test]
+    fn delta_of_identical_plans_is_zero() {
+        let msgs = [facts(4, 30)];
+        let baseline = plan(&msgs, Policy::default(), NOW);
+        let delta = plan_delta(&baseline, &baseline.clone());
+        assert_eq!(delta.changed, 0);
+        assert_eq!(delta.keep_delta, 0);
+        assert!(delta.summary_line().contains("changes nothing"));
+    }
+
+    #[test]
+    fn safety_rules_survive_any_preview() {
+        // Owner/pinned/replied rows stay kept even under the
+        // strictest preview the owner can type.
+        let mut owner = facts(5, 10_000);
+        owner.author = Author::Owner;
+        let mut pinned = facts(6, 10_000);
+        pinned.pinned = true;
+        let (strictest, _) = preview_policy(Some(0), Some(0));
+        let proposed = plan(&[owner, pinned], strictest, NOW);
+        assert_eq!(proposed.keep, 2);
+        assert_eq!(proposed.purge_candidates, 0);
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
