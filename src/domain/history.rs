@@ -113,7 +113,7 @@ impl SampleHistory {
             samples: Vec::new(),
             // A zero capacity would silently forget everything;
             // clamp to one so the latest sample always survives.
-            capacity: capacity.max(1),
+            capacity: if capacity == 0 { 1 } else { capacity },
         }
     }
 
