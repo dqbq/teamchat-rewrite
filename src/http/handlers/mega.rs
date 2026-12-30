@@ -25,6 +25,34 @@ use crate::domain::thresholds;
 /// endpoint, so the held ticks never leave this gate.
 static LAST_CPU_SAMPLE: Mutex<Option<(hardware::CpuTicks, Instant)>> = Mutex::new(None);
 
+/// Last disk/network counter samples, same two-sample rule as
+/// CPU: rates exist only between two real owner reads.
+static LAST_IO_SAMPLE: Mutex<Option<(Vec<io::DiskStats>, Vec<io::NetStats>, Instant)>> =
+    Mutex::new(None);
+
+fn io_rates_two_sample(
+    disks_now: &[io::DiskStats],
+    nets_now: &[io::NetStats],
+) -> (Vec<io::DiskRates>, Vec<io::NetRates>, Option<u64>) {
+    let Ok(mut held) = LAST_IO_SAMPLE.lock() else {
+        return (
+            io::disk_rates(None, disks_now, None),
+            io::net_rates(None, nets_now, None),
+            None,
+        );
+    };
+    let (earlier_disks, earlier_nets, age) = match &*held {
+        Some((d, n, at)) => (Some(d.clone()), Some(n.clone()), Some(at.elapsed().as_secs())),
+        None => (None, None, None),
+    };
+    *held = Some((disks_now.to_vec(), nets_now.to_vec(), Instant::now()));
+    (
+        io::disk_rates(earlier_disks.as_deref(), disks_now, age),
+        io::net_rates(earlier_nets.as_deref(), nets_now, age),
+        age,
+    )
+}
+
 fn cpu_busy_two_sample(current: Option<hardware::CpuTicks>) -> (Option<f64>, Option<u64>) {
     let Some(current) = current else {
         return (None, None);
@@ -80,7 +108,11 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
     let load = system::parse_loadavg(&read_proc("loadavg"));
     let cpuinfo = read_proc("cpuinfo");
     let cpus = system::parse_cpu_count(&cpuinfo);
-    let disks: Vec<Value> = io::parse_diskstats(&read_proc("diskstats"))
+    let disks_parsed = io::parse_diskstats(&read_proc("diskstats"));
+    let nets_parsed = io::parse_net_dev(&read_proc("net/dev"));
+    let (disk_rates, net_rates, io_sample_age_secs) =
+        io_rates_two_sample(&disks_parsed, &nets_parsed);
+    let disks: Vec<Value> = disks_parsed
         .iter()
         .map(|d| {
             json!({
@@ -93,7 +125,7 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             })
         })
         .collect();
-    let networks: Vec<Value> = io::parse_net_dev(&read_proc("net/dev"))
+    let networks: Vec<Value> = nets_parsed
         .iter()
         .map(|n| {
             json!({
@@ -155,6 +187,17 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 "memory_used_percent": memory.map(|m| m.used_percent()),
                 "disks": disks,
                 "networks": networks,
+                "io_sample_age_secs": io_sample_age_secs,
+                "disk_rates": disk_rates.iter().map(|r| json!({
+                    "name": r.name,
+                    "read_bytes_per_sec": r.read_bytes_per_sec,
+                    "written_bytes_per_sec": r.written_bytes_per_sec,
+                })).collect::<Vec<_>>(),
+                "net_rates": net_rates.iter().map(|r| json!({
+                    "name": r.name,
+                    "rx_bytes_per_sec": r.rx_bytes_per_sec,
+                    "tx_bytes_per_sec": r.tx_bytes_per_sec,
+                })).collect::<Vec<_>>(),
                 "thresholds": {
                     "cpu": levels.cpu.label(),
                     "memory": levels.memory.label(),

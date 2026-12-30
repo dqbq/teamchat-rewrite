@@ -112,6 +112,85 @@ pub fn parse_net_dev(text: &str) -> Vec<NetStats> {
         .collect()
 }
 
+
+/// Per-second rates between two counter samples. A rate is
+/// honest only with a real earlier sample: first read, a
+/// same-second read, a stale sample (>600s), a vanished device,
+/// or a counter that went backwards (reset/wrap) all yield
+/// None for that device — never a fabricated zero.
+#[derive(Debug, PartialEq, Clone)]
+pub struct DiskRates {
+    pub name: String,
+    pub read_bytes_per_sec: Option<f64>,
+    pub written_bytes_per_sec: Option<f64>,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct NetRates {
+    pub name: String,
+    pub rx_bytes_per_sec: Option<f64>,
+    pub tx_bytes_per_sec: Option<f64>,
+}
+
+fn rate(earlier: u64, current: u64, age_secs: u64) -> Option<f64> {
+    if age_secs == 0 || age_secs > 600 || current < earlier {
+        return None;
+    }
+    Some((current - earlier) as f64 / age_secs as f64)
+}
+
+pub fn disk_rates(
+    earlier: Option<&[DiskStats]>,
+    current: &[DiskStats],
+    age_secs: Option<u64>,
+) -> Vec<DiskRates> {
+    current
+        .iter()
+        .map(|d| {
+            let prev = earlier
+                .and_then(|list| list.iter().find(|p| p.name == d.name));
+            let (read, written) = match (prev, age_secs) {
+                (Some(p), Some(age)) => (
+                    rate(p.bytes_read(), d.bytes_read(), age),
+                    rate(p.bytes_written(), d.bytes_written(), age),
+                ),
+                _ => (None, None),
+            };
+            DiskRates {
+                name: d.name.clone(),
+                read_bytes_per_sec: read,
+                written_bytes_per_sec: written,
+            }
+        })
+        .collect()
+}
+
+pub fn net_rates(
+    earlier: Option<&[NetStats]>,
+    current: &[NetStats],
+    age_secs: Option<u64>,
+) -> Vec<NetRates> {
+    current
+        .iter()
+        .map(|n| {
+            let prev = earlier
+                .and_then(|list| list.iter().find(|p| p.name == n.name));
+            let (rx, tx) = match (prev, age_secs) {
+                (Some(p), Some(age)) => (
+                    rate(p.rx_bytes, n.rx_bytes, age),
+                    rate(p.tx_bytes, n.tx_bytes, age),
+                ),
+                _ => (None, None),
+            };
+            NetRates {
+                name: n.name.clone(),
+                rx_bytes_per_sec: rx,
+                tx_bytes_per_sec: tx,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +238,37 @@ badline without colon\n";
         assert!(parse_net_dev("").is_empty());
         assert!(parse_diskstats("8 0 sda x x x").is_empty());
         assert!(parse_net_dev("eth0: 1 2 3").is_empty());
+    }
+
+    #[test]
+    fn rates_need_real_earlier_sample() {
+        let now = parse_diskstats(DISKSTATS);
+        let first = disk_rates(None, &now, None);
+        assert!(first.iter().all(|r| r.read_bytes_per_sec.is_none()));
+        let same_second = disk_rates(Some(&now), &now, Some(0));
+        assert!(same_second.iter().all(|r| r.read_bytes_per_sec.is_none()));
+        let stale = disk_rates(Some(&now), &now, Some(601));
+        assert!(stale.iter().all(|r| r.read_bytes_per_sec.is_none()));
+    }
+
+    #[test]
+    fn rates_are_delta_over_age_and_reset_is_unknown() {
+        let earlier = parse_diskstats(DISKSTATS);
+        let mut later = earlier.clone();
+        later[0].sectors_read += 200; // 200*512 bytes over 10s
+        later[0].sectors_written += 100;
+        later[1].sectors_read = 0; // counter reset
+        let rates = disk_rates(Some(&earlier), &later, Some(10));
+        assert_eq!(rates[0].read_bytes_per_sec, Some(200.0 * 512.0 / 10.0));
+        assert_eq!(rates[0].written_bytes_per_sec, Some(100.0 * 512.0 / 10.0));
+        assert_eq!(rates[1].read_bytes_per_sec, None);
+        let nets = parse_net_dev(NET_DEV);
+        let mut nets_later = nets.clone();
+        nets_later[0].rx_bytes += 50_000;
+        nets_later[0].tx_bytes += 25_000;
+        let nr = net_rates(Some(&nets), &nets_later, Some(5));
+        assert_eq!(nr[0].rx_bytes_per_sec, Some(10_000.0));
+        assert_eq!(nr[0].tx_bytes_per_sec, Some(5_000.0));
+        assert_eq!(net_rates(None, &nets, None)[0].rx_bytes_per_sec, None);
     }
 }
