@@ -2279,6 +2279,199 @@ mod hour_tests {
     }
 }
 
+
+/// UTC weekdays for the posted-at split, Monday first,
+/// unknown last: which days create cold pressure.
+pub const WEEKDAYS: [&str; 8] = [
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "unknown",
+];
+
+/// Weekday index for a posted-at timestamp (UTC, Monday=0).
+/// Epoch day 0 was a Thursday, hence the +3 offset; euclid
+/// division keeps pre-epoch stamps correct too. Unknown age
+/// lands in its own bucket and stays protected.
+pub fn weekday(posted_at_secs: Option<i64>) -> usize {
+    match posted_at_secs {
+        None => 7,
+        Some(secs) => (secs.div_euclid(SECS_PER_DAY) + 3).rem_euclid(7) as usize,
+    }
+}
+
+/// One UTC weekday's rows split by current fate, protected
+/// share named, mirroring the hour-band split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeekdayRow {
+    pub day: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl WeekdayRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC weekday under the live policy.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Weekdays {
+    pub rows: Vec<WeekdayRow>,
+}
+
+impl Weekdays {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(WeekdayRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(WeekdayRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Weekday with most cold rows; ties keep earliest day.
+    pub fn coldest_day(&self) -> Option<&WeekdayRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&WeekdayRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention weekdays: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_day()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.day, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention weekdays: {} messages by UTC weekday, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC weekday and current fate.
+/// Pure, fixed Monday-first order, deletes nothing.
+pub fn weekdays(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Weekdays {
+    let mut out: Vec<WeekdayRow> = WEEKDAYS
+        .iter()
+        .map(|day| WeekdayRow {
+            day,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = weekday(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    Weekdays { rows: out }
+}
+
+#[cfg(test)]
+mod weekday_tests {
+    use super::*;
+
+    // 2026-12-30 00:00:00 UTC was a Wednesday.
+    const WEDNESDAY: i64 = 1_798_588_800;
+    const NOW: i64 = WEDNESDAY + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn weekdays_split_by_utc_day_and_fate() {
+        assert_eq!(weekday(Some(0)), 3); // epoch Thursday
+        assert_eq!(weekday(Some(WEDNESDAY)), 2);
+        assert_eq!(weekday(Some(WEDNESDAY - 2 * SECS_PER_DAY)), 0); // Monday
+        assert_eq!(weekday(Some(WEDNESDAY + 4 * SECS_PER_DAY)), 6); // Sunday
+        assert_eq!(weekday(None), 7);
+        let rows = [
+            row(1, "you", Some(WEDNESDAY - 2 * SECS_PER_DAY)),
+            row(2, "theorem-111", Some(WEDNESDAY)),
+            row(3, "ui-57", Some(WEDNESDAY + 3_600)),
+            row(4, "api-57", None),
+        ];
+        let judged = weekdays(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows[0].day, "monday");
+        assert_eq!(judged.rows[0].protected, 1);
+        assert_eq!(judged.rows[2].purge_candidates, 2);
+        assert_eq!(judged.rows[2].cold_permille(), 1000);
+        assert_eq!(judged.rows[7].day, "unknown");
+        assert_eq!(judged.rows[7].keep, 1);
+        assert_eq!(judged.coldest_day().map(|r| r.day), Some("wednesday"));
+        assert!(judged.summary_line().contains("4 messages by UTC weekday"));
+    }
+
+    #[test]
+    fn empty_store_weekdays_are_honest_zeroes() {
+        let judged = weekdays(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 8);
+        assert!(judged.coldest_day().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.

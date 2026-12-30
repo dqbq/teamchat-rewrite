@@ -201,6 +201,17 @@ type RetentionHours = {
   };
 };
 
+type RetentionWeekdays = {
+  weekdays?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_day?: string | null;
+    rows?: { day: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -280,6 +291,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [roomsBusy, setRoomsBusy] = useState(false);
   const [hours, setHours] = useState<RetentionHours | null>(null);
   const [hoursBusy, setHoursBusy] = useState(false);
+  const [weekdays, setWeekdays] = useState<RetentionWeekdays | null>(null);
+  const [weekdaysBusy, setWeekdaysBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -303,6 +316,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setReasons(null);
         setRooms(null);
         setHours(null);
+        setWeekdays(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -519,6 +533,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.hours?.summary ?? 'Retention hours judged. Nothing deleted.');
   }
 
+  async function weekdaysRetention() {
+    if (!session || weekdaysBusy) return;
+    setWeekdaysBusy(true);
+    const result = await postOwnerJson<RetentionWeekdays>('/api/owner/retention/weekdays', session, {});
+    setWeekdaysBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setWeekdays(result.data);
+    setStatus(result.data.weekdays?.summary ?? 'Retention weekdays judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -534,6 +561,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setReasons(null);
         setRooms(null);
         setHours(null);
+        setWeekdays(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -951,6 +979,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {hours.hours.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.band}>{r.band} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void weekdaysRetention(); }}
+            >
+              <button type="submit" disabled={weekdaysBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {weekdaysBusy ? 'Judging…' : 'By weekday'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC weekdays create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {weekdays?.weekdays ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{weekdays.weekdays.summary ?? 'Weekdays judged.'}</p>
+                {weekdays.weekdays.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {weekdays.weekdays.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.day}>{r.day} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
