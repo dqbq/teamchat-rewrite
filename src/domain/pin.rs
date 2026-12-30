@@ -439,6 +439,24 @@ impl PinWriteTally {
     }
 }
 
+/// Pinned total after one judged write, from the total
+/// counted before it. The dashboard shows this number
+/// straight from the write response, so it must be judged
+/// here, not guessed client-side: only a changed write
+/// moves the total, by exactly one, and an unpin can
+/// never drive it below zero even if the before-count
+/// was stale.
+pub fn total_after_write(total_before: usize, decision: &PinDecision) -> usize {
+    if !decision.changed {
+        return total_before;
+    }
+    if decision.pinned {
+        total_before.saturating_add(1)
+    } else {
+        total_before.saturating_sub(1)
+    }
+}
+
 pub fn tally_writes(decisions: &[PinDecision]) -> PinWriteTally {
     let mut tally = PinWriteTally {
         total: decisions.len(),
@@ -677,5 +695,28 @@ mod tests {
         assert_eq!(tally.now_unpinned, 1);
         assert!(tally.summary_line().contains("2 changed"));
         assert_eq!(tally_writes(&[]).summary_line(), "no pin writes");
+    }
+
+    #[test]
+    fn total_after_write_moves_only_on_change() {
+        let pin_new = decide_write(7, false, PinAction::Pin).unwrap();
+        assert_eq!(total_after_write(3, &pin_new), 4);
+        assert_eq!(total_after_write(0, &pin_new), 1);
+
+        let pin_again = decide_write(7, true, PinAction::Pin).unwrap();
+        assert_eq!(total_after_write(3, &pin_again), 3);
+
+        let unpin = decide_write(7, true, PinAction::Unpin).unwrap();
+        assert_eq!(total_after_write(3, &unpin), 2);
+        // Stale before-count must not underflow the total.
+        assert_eq!(total_after_write(0, &unpin), 0);
+
+        let unpin_again = decide_write(7, false, PinAction::Unpin).unwrap();
+        assert_eq!(total_after_write(3, &unpin_again), 3);
+
+        let toggle_on = decide_write(7, false, PinAction::Toggle).unwrap();
+        assert_eq!(total_after_write(3, &toggle_on), 4);
+        let toggle_off = decide_write(7, true, PinAction::Toggle).unwrap();
+        assert_eq!(total_after_write(3, &toggle_off), 2);
     }
 }

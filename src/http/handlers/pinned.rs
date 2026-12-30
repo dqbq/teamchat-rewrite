@@ -188,9 +188,20 @@ pub async fn store(request: Request) -> laravel::Result<(StatusCode, Json<Value>
     };
     let decision = pin::decide_write(input.message_id, message.pinned, action)
         .expect("positive id already judged");
+    // Count before the write so the response can carry the
+    // judged total after it; the dashboard must never have
+    // to guess the new pinned count from a stale listing.
+    let total_before = Message::query()
+        .limit(10_000)
+        .get()
+        .await?
+        .iter()
+        .filter(|m| m.pinned)
+        .count();
     if decision.changed {
         update!(message { pinned: decision.pinned }).await?;
     }
+    let total_pinned_after = pin::total_after_write(total_before, &decision);
     let tally = pin::tally_writes(&[decision]);
     Ok((
         StatusCode::OK,
@@ -201,6 +212,7 @@ pub async fn store(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             "was_pinned": decision.was_pinned,
             "pinned": decision.pinned,
             "changed": decision.changed,
+            "total_pinned_after": total_pinned_after,
             "summary": decision.summary_line(),
             "retention": decision.retention_label(),
             "tally": {

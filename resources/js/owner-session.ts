@@ -112,6 +112,44 @@ export async function fetchOwnerJson<T>(
   return { ok: true, data };
 }
 
+/**
+ * POST JSON to an owner-only endpoint with the session header.
+ * Same refusal contract as fetchOwnerJson: 403 means the session
+ * is dead and the caller should ask for proof again. The body is
+ * judged server-side; an idempotent repeat is a success the
+ * server reports honestly (changed: false), never a client guess.
+ */
+export async function postOwnerJson<T>(
+  path: string,
+  session: string,
+  payload: Record<string, unknown>,
+): Promise<OwnerFetchResult<T>> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-owner-session': session,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return { ok: false, error: 'Owner request failed.', refused: false };
+  }
+  const data = (await res.json().catch(() => ({}))) as T & {
+    error?: string;
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: data.error ?? 'Owner request refused.',
+      refused: res.status === 403,
+    };
+  }
+  return { ok: true, data };
+}
+
 /** Human wording for a session lifetime, for status lines. */
 export function describeLifetime(lifetimeSecs: number | null): string {
   if (lifetimeSecs == null || lifetimeSecs <= 0) {

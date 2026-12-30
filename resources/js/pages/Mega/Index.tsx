@@ -10,6 +10,7 @@ import {
   clearOwnerSession,
   describeLifetime,
   fetchOwnerJson,
+  postOwnerJson,
   readOwnerSession,
   unlockOwnerSession,
 } from '../../owner-session';
@@ -100,6 +101,16 @@ type Pinned = {
   pinned?: { id: number; room: string; agent: string; preview: string }[];
 };
 
+type PinWriteResult = {
+  message_id?: number;
+  action?: string;
+  pinned?: boolean;
+  changed?: boolean;
+  total_pinned_after?: number;
+  summary?: string;
+  retention?: string;
+};
+
 function Layer({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
@@ -145,6 +156,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [token, setToken] = useState('');
   const [status, setStatus] = useState('');
   const [loading, setLoading] = useState(false);
+  const [pinId, setPinId] = useState('');
+  const [pinBusy, setPinBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -195,6 +208,34 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setSession(result.session);
     setStatus(describeLifetime(result.lifetimeSecs));
     await load(result.session);
+  }
+
+  async function writePin(messageId: number, action: 'pin' | 'unpin') {
+    if (!session || pinBusy) return;
+    setPinBusy(true);
+    const result = await postOwnerJson<PinWriteResult>('/api/owner/pinned', session, {
+      message_id: messageId,
+      action,
+    });
+    setPinBusy(false);
+    if (!result.ok) {
+      if (result.refused) {
+        clearOwnerSession();
+        setSession(null);
+        setMega(null);
+        setRetention(null);
+        setPinned(null);
+        setStatus('Owner session refused or expired. Unlock again.');
+      } else {
+        setStatus(result.error);
+      }
+      return;
+    }
+    const summary = result.data.summary ?? `message ${messageId} ${action} judged`;
+    const total = result.data.total_pinned_after;
+    setStatus(total != null ? `${summary} · ${total} pinned now.` : summary);
+    if (action === 'pin') setPinId('');
+    await load(session);
   }
 
   function lock() {
@@ -370,7 +411,17 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
               <ul className="mt-3 space-y-2">
                 {pinned.pinned.slice(0, 10).map((pin) => (
                   <li key={pin.id} className="rounded-xl border border-[#232b4a] px-4 py-3 text-sm">
-                    <span className="font-medium text-[#eef1ff]">#{pin.id} · {pin.room} · {pin.agent || 'unknown'}</span>
+                    <span className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-[#eef1ff]">#{pin.id} · {pin.room} · {pin.agent || 'unknown'}</span>
+                      <button
+                        type="button"
+                        disabled={pinBusy}
+                        onClick={() => void writePin(pin.id, 'unpin')}
+                        className="rounded-lg border border-[#232b4a] px-3 py-1 text-xs text-[#c6cdea] disabled:opacity-60"
+                      >
+                        Unpin
+                      </button>
+                    </span>
                     <span className="block text-[#c6cdea]">{pin.preview}</span>
                   </li>
                 ))}
@@ -379,6 +430,33 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
               <p className="mt-2 text-sm text-[#9aa5c7]">Nothing pinned yet. Pinned decisions stay forever under retention.</p>
             )}
             {pinned.truncated ? <p className="mt-2 text-sm text-[#9aa5c7]">Showing the newest pins only; the full count is above.</p> : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const id = Number(pinId);
+                if (Number.isInteger(id) && id > 0) void writePin(id, 'pin');
+                else setStatus('Pin needs a positive message id.');
+              }}
+            >
+              <label className="sr-only" htmlFor="mega-pin-id">Message id to pin</label>
+              <input
+                id="mega-pin-id"
+                inputMode="numeric"
+                value={pinId}
+                onChange={(event) => setPinId(event.target.value)}
+                placeholder="Message id to pin"
+                className="min-w-44 rounded-xl border border-[#232b4a] bg-[#0b0e1a] px-4 py-2 text-sm text-[#eef1ff]"
+              />
+              <button
+                type="submit"
+                disabled={pinBusy || !pinId}
+                className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+              >
+                {pinBusy ? 'Pinning…' : 'Pin message'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Owner-only write; repeats are honest no-ops.</span>
+            </form>
           </section>
         ) : null}
 
