@@ -36,3 +36,4 @@ pub mod digest;
 pub mod export;
 pub mod history;
 pub mod retention;
+pub mod pin;

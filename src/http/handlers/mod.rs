@@ -12,3 +12,4 @@ pub mod rooms;
 pub mod tasks;
 pub mod welcome;
 pub mod retention;
+pub mod pinned;

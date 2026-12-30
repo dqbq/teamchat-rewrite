@@ -3,7 +3,8 @@ use serde_json::json;
 
 use crate::domain::roster::{AGENTS, TASKS};
 use crate::http::handlers::{
-    composer, digest, export, legacy_import, mega, messages, owner_session, presence, retention,
+    composer, digest, export, legacy_import, mega, messages, owner_session, pinned, presence,
+    retention,
     search,
 };
 
@@ -30,6 +31,7 @@ pub fn routes(route: &mut Router) {
     route.post("/owner/session", owner_session::store);
     route.get("/owner/mega", mega::index);
     route.get("/owner/retention", retention::index);
+    route.get("/owner/pinned", pinned::index);
     route.post("/import/legacy", legacy_import::store);
     route.get("/tasks", async || {
         let tasks: Vec<_> = TASKS
