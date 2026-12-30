@@ -300,6 +300,17 @@ type RetentionMillennia = {
   };
 };
 
+type RetentionEras = {
+  eras?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_era?: string | null;
+    rows?: { era: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -397,6 +408,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [centuriesBusy, setCenturiesBusy] = useState(false);
   const [millennia, setMillennia] = useState<RetentionMillennia | null>(null);
   const [millenniaBusy, setMillenniaBusy] = useState(false);
+  const [eras, setEras] = useState<RetentionEras | null>(null);
+  const [erasBusy, setErasBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -429,6 +442,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setSeasons(null);
         setCenturies(null);
         setMillennia(null);
+        setEras(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -762,6 +776,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.millennia?.summary ?? 'Retention millennia judged. Nothing deleted.');
   }
 
+  async function erasRetention() {
+    if (!session || erasBusy) return;
+    setErasBusy(true);
+    const result = await postOwnerJson<RetentionEras>('/api/owner/retention/eras', session, {});
+    setErasBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setEras(result.data);
+    setStatus(result.data.eras?.summary ?? 'Retention eras judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -786,6 +813,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setSeasons(null);
         setCenturies(null);
         setMillennia(null);
+        setEras(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1392,6 +1420,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {millennia.millennia.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.millennium}>{r.millennium} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void erasRetention(); }}
+            >
+              <button type="submit" disabled={erasBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {erasBusy ? 'Judging…' : 'By era'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC eras create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {eras?.eras ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{eras.eras.summary ?? 'Eras judged.'}</p>
+                {eras.eras.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {eras.eras.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.era}>{r.era} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}

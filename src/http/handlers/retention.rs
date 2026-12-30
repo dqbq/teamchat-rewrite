@@ -1205,3 +1205,54 @@ pub async fn millennia(request: Request) -> laravel::Result<(StatusCode, Json<Va
         })),
     ))
 }
+
+/// Judge the store split by UTC era under the live policy:
+/// which eras create cold pressure, protected share per
+/// era. Owner-only, counts only, deletes nothing.
+pub async fn eras(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::eras(&rows, policy, now);
+    let era_rows: Vec<Value> = judged
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "era": row.era,
+                "total": row.total(),
+                "keep": row.keep,
+                "archive": row.archive,
+                "purge_candidates": row.purge_candidates,
+                "protected": row.protected,
+                "cold": row.cold(),
+                "cold_permille": row.cold_permille(),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "eras": {
+                "total": judged.total(),
+                "protected": judged.protected(),
+                "cold": judged.cold(),
+                "coldest_era": judged.coldest_era().map(|r| r.era),
+                "rows": era_rows,
+                "summary": judged.summary_line(),
+            },
+        })),
+    ))
+}

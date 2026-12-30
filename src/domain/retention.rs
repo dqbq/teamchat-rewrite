@@ -4166,6 +4166,217 @@ mod millennium_tests {
     }
 }
 
+/// UTC eras for the posted-at split, oldest first, unknown
+/// last: which broad era creates cold pressure. Boundaries
+/// are calendar years, so the era split can never disagree
+/// with the year split it derives from.
+pub const ERAS: [&str; 8] = [
+    "ancient",
+    "medieval",
+    "early-modern",
+    "industrial",
+    "modern",
+    "digital",
+    "future",
+    "unknown",
+];
+
+/// Era index for a posted-at timestamp (UTC). Ancient is
+/// before year 1000, medieval 1000-1499, early-modern
+/// 1500-1799, industrial 1800-1949, modern 1950-1999,
+/// digital 2000-2029, future from 2030. Unknown age lands
+/// in its own bucket and stays protected.
+pub fn era(posted_at_secs: Option<i64>) -> usize {
+    match year(posted_at_secs) {
+        None => 7,
+        Some(y) if y < 1000 => 0,
+        Some(y) if y < 1500 => 1,
+        Some(y) if y < 1800 => 2,
+        Some(y) if y < 1950 => 3,
+        Some(y) if y < 2000 => 4,
+        Some(y) if y < 2030 => 5,
+        Some(_) => 6,
+    }
+}
+
+/// One UTC era's rows split by current fate, protected
+/// share named, mirroring the millennium split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraRow {
+    pub era: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl EraRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC era under the live policy.
+/// Fixed era order, unknown always last and never bucketed
+/// into an epoch era. Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Eras {
+    pub rows: Vec<EraRow>,
+}
+
+impl Eras {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(EraRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(EraRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Era with most cold rows; ties keep the oldest era.
+    pub fn coldest_era(&self) -> Option<&EraRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&EraRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention eras: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_era()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.era, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention eras: {} messages by UTC era, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC era and current fate,
+/// deriving the era from the same year split so the two
+/// can never disagree. Pure, fixed era order with unknown
+/// last, deletes nothing.
+pub fn eras(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Eras {
+    let mut out: Vec<EraRow> = ERAS
+        .iter()
+        .map(|era| EraRow {
+            era,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = era(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    Eras { rows: out }
+}
+
+#[cfg(test)]
+mod era_tests {
+    use super::*;
+
+    // 2026-12-30 00:00:00 UTC.
+    const DECEMBER: i64 = 1_798_588_800;
+    // 2030-01-01 00:00:00 UTC, first instant of the future era.
+    const FUTURE_START: i64 = 1_893_456_000;
+    const NOW: i64 = DECEMBER + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn eras_split_by_utc_era_and_fate() {
+        let rows = [
+            row(1, "you", Some(0)),
+            row(2, "theorem-134", Some(DECEMBER)),
+            row(3, "ui-70", Some(FUTURE_START - SECS_PER_DAY)),
+            row(4, "db-70", Some(FUTURE_START)),
+            row(5, "design-75", None),
+        ];
+        let judged = eras(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 5);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.rows.len(), 8);
+        assert_eq!(judged.rows[4].era, "modern");
+        assert_eq!(judged.rows[4].protected, 1);
+        assert_eq!(judged.rows[5].era, "digital");
+        assert_eq!(judged.rows[5].total(), 2);
+        assert_eq!(judged.rows[6].era, "future");
+        assert_eq!(judged.rows[6].keep, 1);
+        assert_eq!(judged.rows[7].era, "unknown");
+        assert_eq!(judged.rows[7].keep, 1);
+        assert!(judged.summary_line().contains("5 messages by UTC era"));
+    }
+
+    #[test]
+    fn empty_store_eras_are_honest_zeroes() {
+        let judged = eras(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 8);
+        assert_eq!(judged.rows[7].era, "unknown");
+        assert!(judged.coldest_era().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.

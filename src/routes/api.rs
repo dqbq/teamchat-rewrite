@@ -49,6 +49,7 @@ pub fn routes(route: &mut Router) {
     route.post("/owner/retention/seasons", retention::seasons);
     route.post("/owner/retention/centuries", retention::centuries);
     route.post("/owner/retention/millennia", retention::millennia);
+    route.post("/owner/retention/eras", retention::eras);
     route.get("/owner/pinned", pinned::index);
     route.post("/owner/pinned", pinned::store);
     route.post("/import/legacy", legacy_import::store);
