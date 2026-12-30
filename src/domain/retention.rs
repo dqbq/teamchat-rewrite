@@ -1723,6 +1723,179 @@ mod thread_tests {
     }
 }
 
+/// One retention reason's rows split by current fate. The
+/// reason is the audit trail: safety reasons (owner, pinned,
+/// has replies, age unknown) keep however old the row is,
+/// while the age reasons explain every archive and purge
+/// candidate. Each row lands in exactly one reason row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasonRow {
+    pub reason: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+}
+
+impl ReasonRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    fn blank(reason: &'static str) -> Self {
+        Self { reason, keep: 0, archive: 0, purge_candidates: 0 }
+    }
+
+    fn add(&mut self, fate: Fate) {
+        match fate {
+            Fate::Keep => self.keep += 1,
+            Fate::Archive => self.archive += 1,
+            Fate::PurgeCandidate => self.purge_candidates += 1,
+        }
+    }
+}
+
+/// The store split by retention reason under the live
+/// policy: how much is protected history and why, and how
+/// much cold pressure is past-hot versus past-archive.
+/// Counts only, deletes nothing, exactly as threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reasons {
+    pub rows: Vec<ReasonRow>,
+}
+
+impl Reasons {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(ReasonRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(ReasonRow::cold).sum()
+    }
+
+    /// Rows kept by a safety reason, never by age alone.
+    pub fn protected(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.reason,
+                    "owner_authored" | "pinned" | "has_replies" | "age_unknown"
+                )
+            })
+            .map(ReasonRow::total)
+            .sum()
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention reasons: store is empty".to_string();
+        }
+        format!(
+            "retention reasons: {} messages, {} protected by safety reason, {} cold",
+            self.total(),
+            self.protected(),
+            self.cold()
+        )
+    }
+}
+
+/// Bucket every live row by retention reason and fate.
+/// Pure: same rows, policy and now always give the same
+/// split, and nothing is deleted or moved. Reason order
+/// mirrors `judge` priority, so the audit trail reads in
+/// the order the safety rules fire.
+pub fn reasons(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Reasons {
+    let mut buckets = vec![
+        ReasonRow::blank("owner_authored"),
+        ReasonRow::blank("pinned"),
+        ReasonRow::blank("has_replies"),
+        ReasonRow::blank("age_unknown"),
+        ReasonRow::blank("within_hot_window"),
+        ReasonRow::blank("past_hot_window"),
+        ReasonRow::blank("past_archive_window"),
+    ];
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = match reason {
+            Reason::OwnerAuthored => 0,
+            Reason::Pinned => 1,
+            Reason::HasReplies => 2,
+            Reason::AgeUnknown => 3,
+            Reason::WithinHotWindow => 4,
+            Reason::PastHotWindow => 5,
+            Reason::PastArchiveWindow => 6,
+        };
+        buckets[index].add(fate);
+    }
+    Reasons { rows: buckets }
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn row(id: i64, agent: &str, age_days: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: age_days.map(|d| NOW - d * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn reasons_split_by_audit_trail_and_fate() {
+        let mut pinned = row(2, "lean-55", Some(900));
+        pinned.pinned = true;
+        let mut root = row(3, "theorem-104", Some(900));
+        root.reply_count = 2;
+        let rows = [
+            row(1, "you", Some(900)),
+            pinned,
+            root,
+            row(4, "audit-57", None),
+            row(5, "audit-57", Some(1)),
+            row(6, "audit-57", Some(30)),
+            row(7, "audit-57", Some(300)),
+        ];
+        let judged = reasons(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 7);
+        assert_eq!(judged.protected(), 4);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows[0].reason, "owner_authored");
+        assert_eq!(judged.rows[0].keep, 1);
+        assert_eq!(judged.rows[3].reason, "age_unknown");
+        assert_eq!(judged.rows[3].keep, 1);
+        assert_eq!(judged.rows[5].archive, 1);
+        assert_eq!(judged.rows[6].purge_candidates, 1);
+        assert!(judged.summary_line().contains("7 messages, 4 protected"));
+    }
+
+    #[test]
+    fn empty_store_reasons_are_honest_zeroes() {
+        let judged = reasons(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.protected(), 0);
+        assert_eq!(judged.rows.len(), 7);
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.

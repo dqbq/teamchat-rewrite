@@ -571,3 +571,68 @@ pub async fn threads(request: Request) -> laravel::Result<(StatusCode, Json<Valu
         })),
     ))
 }
+
+/// Judge the store split by retention reason under the
+/// live policy: the audit trail behind every keep, archive
+/// and purge candidate, counts only. Owner proof first,
+/// exactly as `threads`; a refused request reads nothing.
+/// Per-room totals ride along, nothing is deleted.
+pub async fn reasons(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::reasons(&rows, policy, now);
+    let reason_rows: Vec<Value> = judged
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "reason": row.reason,
+                "total": row.total(),
+                "keep": row.keep,
+                "archive": row.archive,
+                "purge_candidates": row.purge_candidates,
+                "cold": row.cold(),
+            })
+        })
+        .collect();
+    let rooms: Vec<Value> = retention::live_rooms(&rows)
+        .iter()
+        .map(|room| {
+            let room_rows: Vec<LiveRow> =
+                rows.iter().filter(|r| &r.room == room).cloned().collect();
+            let room_reasons = retention::reasons(&room_rows, policy, now);
+            json!({
+                "room": room,
+                "total": room_reasons.total(),
+                "protected": room_reasons.protected(),
+                "cold": room_reasons.cold(),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "reasons": {
+                "total": judged.total(),
+                "protected": judged.protected(),
+                "cold": judged.cold(),
+                "rows": reason_rows,
+                "summary": judged.summary_line(),
+            },
+            "rooms": rooms,
+        })),
+    ))
+}
