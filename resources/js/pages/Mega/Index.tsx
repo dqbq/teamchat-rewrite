@@ -4,7 +4,11 @@
 // here and no metric is invented: absent layers render as absent.
 
 type Mega = {
-  hardware?: { cpu_model?: string | null; cpu_cores?: number; memory_used_percent?: number | null };
+  hardware?: {
+    cpu_model?: string | null; cpu_cores?: number; memory_used_percent?: number | null;
+    cpu_busy_percent?: number | null; cpu_sample_age_secs?: number | null;
+    thresholds?: { cpu?: string; memory?: string; load?: string; procs?: string; io_errors?: string; overall?: string };
+  };
   system?: { load_one?: number | null; uptime_secs?: number | null; memory_health?: string | null };
   software?: {
     rooms?: number; agents?: number; tasks_working?: number; tasks_open?: number;
@@ -38,7 +42,10 @@ export default function Index({ mega }: { mega?: Mega }) {
             <Layer title="Hardware">
               <p>{mega.hardware?.cpu_model ?? 'CPU unknown'}</p>
               <p>{mega.hardware?.cpu_cores ?? '—'} cores</p>
+              <p>CPU busy {mega.hardware?.cpu_busy_percent != null ? `${mega.hardware.cpu_busy_percent.toFixed(1)}%` : 'unknown (first sample)'}</p>
               <p>Memory used {mega.hardware?.memory_used_percent ?? '—'}%</p>
+              <p>Thresholds cpu {mega.hardware?.thresholds?.cpu ?? 'unknown'} · memory {mega.hardware?.thresholds?.memory ?? 'unknown'} · load {mega.hardware?.thresholds?.load ?? 'unknown'}</p>
+              <p>Overall {mega.hardware?.thresholds?.overall ?? 'unknown'}</p>
             </Layer>
             <Layer title="System">
               <p>Load {mega.system?.load_one ?? '—'}</p>

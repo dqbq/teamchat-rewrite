@@ -94,6 +94,28 @@ pub fn parse_procs_running(text: &str) -> Option<u64> {
         .and_then(|rest| rest.trim().parse().ok())
 }
 
+/// Widest honest window for a two-sample busy reading. Older
+/// than this the average hides spikes the owner asked to see,
+/// so the dashboard must say unknown instead of smoothing.
+pub const MAX_SAMPLE_AGE_SECS: u64 = 600;
+
+/// Busy percent from a held earlier sample and the current one.
+/// `None` on the first sample (nothing held yet), a same-second
+/// re-read (window too thin to judge), or a stale sample.
+pub fn busy_from_samples(
+    earlier: Option<CpuTicks>,
+    current: CpuTicks,
+    age_secs: Option<u64>,
+) -> Option<f64> {
+    let earlier = earlier?;
+    match age_secs {
+        Some(age) if (1..=MAX_SAMPLE_AGE_SECS).contains(&age) => {
+            current.busy_percent_since(&earlier)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CpuHealth {
     Ok,
@@ -153,6 +175,25 @@ mod tests {
         assert_eq!(parse_context_switches(STAT), Some(987654));
         assert_eq!(parse_procs_running(STAT), Some(3));
         assert_eq!(parse_context_switches(""), None);
+    }
+
+    #[test]
+    fn two_sample_window_rules() {
+        let earlier = parse_cpu_aggregate(STAT).unwrap();
+        let later = CpuTicks { user: 200, idle: 900, ..earlier };
+        // First sample: nothing held, honestly unknown.
+        assert_eq!(busy_from_samples(None, later, Some(30)), None);
+        // Same-second re-read: window too thin.
+        assert_eq!(busy_from_samples(Some(earlier), later, Some(0)), None);
+        // Stale sample: average would hide spikes.
+        assert_eq!(
+            busy_from_samples(Some(earlier), later, Some(MAX_SAMPLE_AGE_SECS + 1)),
+            None
+        );
+        assert_eq!(busy_from_samples(Some(earlier), later, None), None);
+        // Honest window judges.
+        let busy = busy_from_samples(Some(earlier), later, Some(30)).unwrap();
+        assert!((busy - 50.0).abs() < 0.01);
     }
 
     #[test]

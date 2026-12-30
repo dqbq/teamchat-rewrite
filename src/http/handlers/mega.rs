@@ -5,7 +5,8 @@
 //! Software layer tallies rooms/agents/tasks from the seeded
 //! roster, with exact-SHA CI state from the deploy stamp.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use laravel::prelude::*;
 use serde_json::{Value, json};
@@ -18,6 +19,26 @@ use crate::domain::session_token;
 use crate::domain::software;
 use crate::domain::system;
 use crate::domain::thresholds;
+
+/// Last aggregate CPU sample, held between owner dashboard
+/// reads so busy percent is a real two-sample delta. Owner-only
+/// endpoint, so the held ticks never leave this gate.
+static LAST_CPU_SAMPLE: Mutex<Option<(hardware::CpuTicks, Instant)>> = Mutex::new(None);
+
+fn cpu_busy_two_sample(current: Option<hardware::CpuTicks>) -> (Option<f64>, Option<u64>) {
+    let Some(current) = current else {
+        return (None, None);
+    };
+    let Ok(mut held) = LAST_CPU_SAMPLE.lock() else {
+        return (None, None);
+    };
+    let (earlier, age) = match *held {
+        Some((ticks, at)) => (Some(ticks), Some(at.elapsed().as_secs())),
+        None => (None, None),
+    };
+    *held = Some((current, Instant::now()));
+    (hardware::busy_from_samples(earlier, current, age), age)
+}
 
 fn read_proc(name: &str) -> String {
     std::fs::read_to_string(format!("/proc/{name}")).unwrap_or_default()
@@ -91,10 +112,11 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
         .iter()
         .map(|n| n.rx_errors.saturating_add(n.tx_errors))
         .sum();
-    // Single sample: no earlier CPU sample held, so busy percent
-    // is honestly unknown here, never fabricated from boot ticks.
+    // Two-sample busy: first owner read holds the sample and
+    // honestly reports unknown; later reads judge the delta.
+    let (cpu_busy_percent, cpu_sample_age_secs) = cpu_busy_two_sample(aggregate);
     let levels = thresholds::judge(
-        None,
+        cpu_busy_percent,
         memory.map(|m| m.used_percent()),
         load.map(|l| l.one),
         hardware::parse_procs_running(&stat),
@@ -124,6 +146,8 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 "cpu_cores": cores.len(),
                 "cpu_ticks_total": aggregate.map(|a| a.total()),
                 "cpu_ticks_idle": aggregate.map(|a| a.idle_all()),
+                "cpu_busy_percent": cpu_busy_percent,
+                "cpu_sample_age_secs": cpu_sample_age_secs,
                 "context_switches": hardware::parse_context_switches(&stat),
                 "procs_running": hardware::parse_procs_running(&stat),
                 "memory_total_kb": memory.map(|m| m.total_kb),
