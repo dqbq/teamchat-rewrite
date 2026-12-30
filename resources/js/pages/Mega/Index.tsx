@@ -395,6 +395,15 @@ type RetentionQuarterHoursOfDay = {
   };
 };
 
+type RetentionHalfHoursOfDay = {
+  half_hours_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_half_hour?: string | null;
+    rows?: { half_hour: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -536,6 +545,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [minutesOfDayBusy, setMinutesOfDayBusy] = useState(false);
   const [quarterHoursOfDay, setQuarterHoursOfDay] = useState<RetentionQuarterHoursOfDay | null>(null);
   const [quarterHoursOfDayBusy, setQuarterHoursOfDayBusy] = useState(false);
+  const [halfHoursOfDay, setHalfHoursOfDay] = useState<RetentionHalfHoursOfDay | null>(null);
+  const [halfHoursOfDayBusy, setHalfHoursOfDayBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -579,6 +590,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setHoursOfWeek(null);
         setMinutesOfDay(null);
         setQuarterHoursOfDay(null);
+        setHalfHoursOfDay(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -1050,6 +1062,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.quarter_hours_of_day?.summary ?? 'Retention quarter-hours-of-day judged. Nothing deleted.');
   }
 
+  async function halfHoursOfDayRetention() {
+    if (!session || halfHoursOfDayBusy) return;
+    setHalfHoursOfDayBusy(true);
+    const result = await postOwnerJson<RetentionHalfHoursOfDay>('/api/owner/retention/half-hours-of-day', session, {});
+    setHalfHoursOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setHalfHoursOfDay(result.data);
+    setStatus(result.data.half_hours_of_day?.summary ?? 'Retention half-hours-of-day judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -1085,6 +1107,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setHoursOfWeek(null);
         setMinutesOfDay(null);
         setQuarterHoursOfDay(null);
+        setHalfHoursOfDay(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1916,6 +1939,24 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {quarterHoursOfDay.quarter_hours_of_day.rows.map((r) => (
                       <li key={r.quarter_hour}>{r.quarter_hour} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+                        <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void halfHoursOfDayRetention(); }}>
+              <button type="submit" disabled={halfHoursOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {halfHoursOfDayBusy ? 'Judging…' : 'By half-hour-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily half-hours create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {halfHoursOfDay?.half_hours_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{halfHoursOfDay.half_hours_of_day.summary ?? 'Half-hours-of-day judged.'}</p>
+                {halfHoursOfDay.half_hours_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {halfHoursOfDay.half_hours_of_day.rows.map((r) => (
+                      <li key={r.half_hour}>{r.half_hour} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}

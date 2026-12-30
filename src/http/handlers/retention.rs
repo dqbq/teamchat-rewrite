@@ -1735,3 +1735,35 @@ pub async fn quarter_hours_of_day(request: Request) -> laravel::Result<(StatusCo
         },
     }))))
 }
+
+/// Judge the store split by UTC half-hour of day:
+/// which daily half-hours create cold pressure,
+/// protected share per half-hour. Owner-only,
+/// counts only, deletes nothing.
+pub async fn half_hours_of_day(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((StatusCode::FORBIDDEN, Json(json!({ "error": "owner proof required" }))));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::half_hours_of_day(&rows, policy, now);
+    let half_hour_rows: Vec<Value> = judged.rows.iter().filter(|row| row.total() > 0).map(|row| {
+        json!({
+            "half_hour": row.half_hour, "total": row.total(), "keep": row.keep,
+            "archive": row.archive, "purge_candidates": row.purge_candidates,
+            "protected": row.protected, "cold": row.cold(),
+            "cold_permille": row.cold_permille(),
+        })
+    }).collect();
+    Ok((StatusCode::OK, Json(json!({
+        "source": "live_message_store", "deletes_nothing": true,
+        "policy": { "hot_days": policy.hot_days, "archive_days": policy.archive_days },
+        "half_hours_of_day": {
+            "total": judged.total(), "protected": judged.protected(),
+            "cold": judged.cold(),
+            "coldest_half_hour": judged.coldest_half_hour().map(|r| r.half_hour.clone()),
+            "rows": half_hour_rows, "summary": judged.summary_line(),
+        },
+    }))))
+}
