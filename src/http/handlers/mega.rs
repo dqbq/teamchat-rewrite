@@ -11,6 +11,7 @@ use laravel::prelude::*;
 use serde_json::{Value, json};
 
 use crate::domain::hardware;
+use crate::domain::io;
 use crate::domain::owner::token_proves_owner;
 use crate::domain::session_token;
 use crate::domain::system;
@@ -55,6 +56,33 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
     let load = system::parse_loadavg(&read_proc("loadavg"));
     let cpuinfo = read_proc("cpuinfo");
     let cpus = system::parse_cpu_count(&cpuinfo);
+    let disks: Vec<Value> = io::parse_diskstats(&read_proc("diskstats"))
+        .iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "reads_completed": d.reads_completed,
+                "bytes_read": d.bytes_read(),
+                "writes_completed": d.writes_completed,
+                "bytes_written": d.bytes_written(),
+                "ios_in_progress": d.ios_in_progress,
+            })
+        })
+        .collect();
+    let networks: Vec<Value> = io::parse_net_dev(&read_proc("net/dev"))
+        .iter()
+        .map(|n| {
+            json!({
+                "name": n.name,
+                "rx_bytes": n.rx_bytes,
+                "rx_packets": n.rx_packets,
+                "rx_errors": n.rx_errors,
+                "tx_bytes": n.tx_bytes,
+                "tx_packets": n.tx_packets,
+                "tx_errors": n.tx_errors,
+            })
+        })
+        .collect();
 
     Ok((
         StatusCode::OK,
@@ -69,6 +97,8 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 "memory_total_kb": memory.map(|m| m.total_kb),
                 "memory_available_kb": memory.map(|m| m.available_kb),
                 "memory_used_percent": memory.map(|m| m.used_percent()),
+                "disks": disks,
+                "networks": networks,
             },
             "system": {
                 "load_one": load.map(|l| l.one),
