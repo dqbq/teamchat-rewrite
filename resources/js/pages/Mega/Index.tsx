@@ -140,6 +140,15 @@ type RetentionTimeline = {
   };
 };
 
+type RetentionCohorts = {
+  cohorts?: {
+    total?: number;
+    unknown_age?: number;
+    bands?: { label: string; total: number; keep: number; archive: number; purge_candidates: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -207,6 +216,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [bucketDays, setBucketDays] = useState('');
   const [timeline, setTimeline] = useState<RetentionTimeline | null>(null);
   const [timelineBusy, setTimelineBusy] = useState(false);
+  const [cohorts, setCohorts] = useState<RetentionCohorts | null>(null);
+  const [cohortsBusy, setCohortsBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -224,6 +235,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setPreview(null);
         setForecast(null);
         setTimeline(null);
+        setCohorts(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -280,6 +292,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setPreview(null);
         setForecast(null);
         setTimeline(null);
+        setCohorts(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -358,6 +371,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.timeline?.summary ?? 'Retention timeline judged. Nothing deleted.');
   }
 
+  async function cohortsRetention() {
+    if (!session || cohortsBusy) return;
+    setCohortsBusy(true);
+    const result = await postOwnerJson<RetentionCohorts>('/api/owner/retention/cohorts', session, {});
+    setCohortsBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setCohorts(result.data);
+    setStatus(result.data.cohorts?.summary ?? 'Retention cohorts judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -367,6 +393,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setPreview(null);
     setForecast(null);
         setTimeline(null);
+        setCohorts(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -658,6 +685,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {timeline.timeline.buckets.filter((b) => b.crossing > 0).map((b) => (
                       <li key={b.start_day}>Days {b.start_day}–{b.end_day}: {b.crossing} cross ({b.to_archive} to archive, {b.to_purge} to purge-candidate)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void cohortsRetention(); }}
+            >
+              <button type="submit" disabled={cohortsBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {cohortsBusy ? 'Judging…' : 'Age cohorts'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Fixed age bands split by fate. Cohorts only — deletes nothing.</span>
+            </form>
+            {cohorts?.cohorts ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{cohorts.cohorts.summary ?? 'Cohorts judged.'}</p>
+                {cohorts.cohorts.bands?.some((b) => b.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {cohorts.cohorts.bands.filter((b) => b.total > 0).map((b) => (
+                      <li key={b.label}>{b.label}: {b.total} ({b.keep} keep, {b.archive} archive, {b.purge_candidates} purge-candidates)</li>
                     ))}
                   </ul>
                 ) : null}

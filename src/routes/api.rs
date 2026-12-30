@@ -34,6 +34,7 @@ pub fn routes(route: &mut Router) {
     route.post("/owner/retention/preview", retention::preview);
     route.post("/owner/retention/forecast", retention::forecast);
     route.post("/owner/retention/timeline", retention::timeline);
+    route.post("/owner/retention/cohorts", retention::cohorts);
     route.get("/owner/pinned", pinned::index);
     route.post("/owner/pinned", pinned::store);
     route.post("/import/legacy", legacy_import::store);

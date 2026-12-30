@@ -1103,6 +1103,217 @@ mod preview_tests {
     }
 }
 
+/// Age bands for the cohort view, in days: `[start, end)`.
+/// The edges mirror the owner's cadences — a day, a week,
+/// the hot window's neighbourhood, a quarter, the archive
+/// window — so a band boundary is always a day the owner
+/// already reasons about. The last band is open-ended.
+pub const COHORT_BANDS: [(i64, Option<i64>); 6] = [
+    (0, Some(1)),
+    (1, Some(7)),
+    (7, Some(30)),
+    (30, Some(90)),
+    (90, Some(180)),
+    (180, None),
+];
+
+/// One age cohort: messages whose age lands in
+/// `[start_day, end_day)` days (open-ended when `end_day`
+/// is `None`), split by their current fate. Counts only —
+/// cohorts answer "how old is the store", ids stay with
+/// plan/forecast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cohort {
+    pub start_day: i64,
+    pub end_day: Option<i64>,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+}
+
+impl Cohort {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    /// Human band label, e.g. `7-30d` or `180d+`.
+    pub fn label(&self) -> String {
+        match self.end_day {
+            Some(end) => format!("{}-{}d", self.start_day, end),
+            None => format!("{}d+", self.start_day),
+        }
+    }
+}
+
+/// The store's age shape under the live policy. Unknown-age
+/// rows are counted separately and never placed in a band:
+/// missing data must not read as any particular age, the
+/// same rule that keeps them forever in `judge`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cohorts {
+    pub bands: Vec<Cohort>,
+    pub unknown_age: usize,
+}
+
+impl Cohorts {
+    pub fn total(&self) -> usize {
+        self.bands.iter().map(Cohort::total).sum::<usize>() + self.unknown_age
+    }
+
+    /// The band carrying the most messages, if any band
+    /// carries any. Ties keep the youngest band: recent
+    /// growth is the shape the owner acts on first.
+    pub fn largest_band(&self) -> Option<&Cohort> {
+        self.bands
+            .iter()
+            .filter(|band| band.total() > 0)
+            .fold(None, |best: Option<&Cohort>, band| match best {
+                Some(current) if current.total() >= band.total() => Some(current),
+                _ => Some(band),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention cohorts: store is empty".to_string();
+        }
+        let largest = self
+            .largest_band()
+            .map(|band| {
+                format!(
+                    "; largest cohort {} with {} messages",
+                    band.label(),
+                    band.total()
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "retention cohorts: {} messages by age{}{}",
+            self.total(),
+            largest,
+            if self.unknown_age > 0 {
+                format!(" ({} unknown age)", self.unknown_age)
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// Bucket every message by age band and current fate. Pure:
+/// same rows, policy and now always give the same cohorts,
+/// and nothing is deleted or moved. An age exactly on a
+/// band edge belongs to the band starting that day;
+/// future-dated rows clamp into the youngest band rather
+/// than vanishing, and safety keeps appear inside their
+/// band as `keep`, so an old band full of keeps reads as
+/// protected history, not purge pressure.
+pub fn cohorts(messages: &[MessageFacts], policy: Policy, now_secs: i64) -> Cohorts {
+    let mut bands: Vec<Cohort> = COHORT_BANDS
+        .iter()
+        .map(|&(start_day, end_day)| Cohort {
+            start_day,
+            end_day,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+        })
+        .collect();
+    let mut unknown_age = 0;
+    for facts in messages {
+        let Some(posted) = facts.posted_at_secs else {
+            unknown_age += 1;
+            continue;
+        };
+        let age_days = ((now_secs - posted) / SECS_PER_DAY).max(0);
+        let index = COHORT_BANDS
+            .iter()
+            .rposition(|&(start, _)| age_days >= start)
+            .unwrap_or(0);
+        match judge(facts, policy, now_secs).0 {
+            Fate::Keep => bands[index].keep += 1,
+            Fate::Archive => bands[index].archive += 1,
+            Fate::PurgeCandidate => bands[index].purge_candidates += 1,
+        }
+    }
+    Cohorts { bands, unknown_age }
+}
+
+#[cfg(test)]
+mod cohort_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn facts(id: i64, age_days: i64) -> MessageFacts {
+        MessageFacts {
+            id,
+            author: Author::Agent,
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: Some(NOW - age_days * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn cohorts_bucket_by_age_band_and_fate() {
+        // Live policy hot 14d / archive 180d: age 0 and 6
+        // keep in bands 0-1/1-7, age 20 archives in 7-30,
+        // age 100 archives in 90-180, age 200 is a purge
+        // candidate in 180+.
+        let rows = [facts(1, 0), facts(2, 6), facts(3, 20), facts(4, 100), facts(5, 200)];
+        let judged = cohorts(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 5);
+        assert_eq!(judged.bands[0].keep, 1);
+        assert_eq!(judged.bands[1].keep, 1);
+        assert_eq!(judged.bands[2].archive, 1);
+        assert_eq!(judged.bands[4].archive, 1);
+        assert_eq!(judged.bands[5].purge_candidates, 1);
+        assert_eq!(judged.bands[5].label(), "180d+");
+        assert!(judged.summary_line().contains("5 messages by age"));
+    }
+
+    #[test]
+    fn cohort_edges_belong_to_the_band_starting_that_day() {
+        let rows = [facts(1, 1), facts(2, 7), facts(3, 30), facts(4, 90), facts(5, 180)];
+        let judged = cohorts(&rows, Policy::default(), NOW);
+        for (index, band) in judged.bands.iter().enumerate().skip(1) {
+            assert_eq!(band.total(), 1, "band {index}");
+        }
+        assert_eq!(judged.bands[0].total(), 0);
+    }
+
+    #[test]
+    fn unknown_age_and_future_rows_never_vanish() {
+        let mut unknown = facts(1, 500);
+        unknown.posted_at_secs = None;
+        let future = facts(2, -3);
+        let judged = cohorts(&[unknown, future], Policy::default(), NOW);
+        assert_eq!(judged.unknown_age, 1);
+        assert_eq!(judged.bands[0].keep, 1);
+        assert_eq!(judged.total(), 2);
+        assert!(judged.summary_line().contains("1 unknown age"));
+    }
+
+    #[test]
+    fn safety_keeps_show_inside_their_old_band() {
+        let mut owner = facts(1, 900);
+        owner.author = Author::Owner;
+        let judged = cohorts(&[owner], Policy::default(), NOW);
+        assert_eq!(judged.bands[5].keep, 1);
+        assert_eq!(judged.bands[5].purge_candidates, 0);
+        assert_eq!(judged.largest_band().map(|b| b.start_day), Some(180));
+    }
+
+    #[test]
+    fn empty_store_cohorts_are_honest_zeroes() {
+        let judged = cohorts(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.largest_band(), None);
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.

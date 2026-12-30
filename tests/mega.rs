@@ -63,3 +63,13 @@ async fn retention_timeline_is_refused_without_owner_proof(app: Application) {
         .assert_forbidden()
         .assert_json(json!({ "error": "owner proof required" }));
 }
+
+#[laravel::test]
+async fn retention_cohorts_are_refused_without_owner_proof(app: Application) {
+    // The store's age shape is owner planning data: without
+    // proof the cohorts read no rows and return no bands.
+    app.post("/api/owner/retention/cohorts")
+        .await
+        .assert_forbidden()
+        .assert_json(json!({ "error": "owner proof required" }));
+}

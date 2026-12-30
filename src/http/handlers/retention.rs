@@ -371,3 +371,71 @@ pub async fn timeline(request: Request) -> laravel::Result<(StatusCode, Json<Val
         })),
     ))
 }
+
+/// Judge the store's age shape under the live policy:
+/// fixed age bands split by current fate, counts only.
+/// Owner proof first, exactly as `index`; a refused
+/// request reads nothing. Unknown-age rows are counted
+/// separately, per-room totals ride along, and nothing
+/// is deleted or moved.
+pub async fn cohorts(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let facts = retention::facts_from_live(&rows);
+    let judged = retention::cohorts(&facts, policy, now);
+    let bands: Vec<Value> = judged
+        .bands
+        .iter()
+        .map(|band| {
+            json!({
+                "label": band.label(),
+                "start_day": band.start_day,
+                "end_day": band.end_day,
+                "total": band.total(),
+                "keep": band.keep,
+                "archive": band.archive,
+                "purge_candidates": band.purge_candidates,
+            })
+        })
+        .collect();
+    let rooms: Vec<Value> = retention::live_rooms(&rows)
+        .iter()
+        .map(|room| {
+            let room_rows: Vec<LiveRow> =
+                rows.iter().filter(|r| &r.room == room).cloned().collect();
+            let room_facts = retention::facts_from_live(&room_rows);
+            let room_cohorts = retention::cohorts(&room_facts, policy, now);
+            json!({
+                "room": room,
+                "total": room_cohorts.total(),
+                "unknown_age": room_cohorts.unknown_age,
+                "largest_band": room_cohorts.largest_band().map(|b| b.label()),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "cohorts": {
+                "total": judged.total(),
+                "unknown_age": judged.unknown_age,
+                "bands": bands,
+                "summary": judged.summary_line(),
+            },
+            "rooms": rooms,
+        })),
+    ))
+}
