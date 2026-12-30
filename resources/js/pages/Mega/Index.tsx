@@ -355,6 +355,17 @@ type RetentionWeeksOfYear = {
   };
 };
 
+type RetentionWindows = {
+  windows?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_window?: string | null;
+    rows?: { window: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWeeksOfMonth = {
   weeks_of_month?: {
     total?: number;
@@ -475,6 +486,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [weeksOfMonthBusy, setWeeksOfMonthBusy] = useState(false);
   const [weeksOfYear, setWeeksOfYear] = useState<RetentionWeeksOfYear | null>(null);
   const [weeksOfYearBusy, setWeeksOfYearBusy] = useState(false);
+  const [windows, setWindows] = useState<RetentionWindows | null>(null);
+  const [windowsBusy, setWindowsBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -513,7 +526,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setSecondsOfMinute(null);
         setWeeksOfMonth(null);
         setWeeksOfYear(null);
-        setWeeksOfYear(null);
+        setWindows(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -924,6 +937,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     }
     setWeeksOfYear(result.data);
     setStatus(result.data.weeks_of_year?.summary ?? 'Retention weeks-of-year judged. Nothing deleted.');
+  }
+
+  async function windowsRetention() {
+    if (!session || windowsBusy) return;
+    setWindowsBusy(true);
+    const result = await postOwnerJson<RetentionWindows>('/api/owner/retention/windows', session, {});
+    setWindowsBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setWindows(result.data);
+    setStatus(result.data.windows?.summary ?? 'Retention windows judged. Nothing deleted.');
   }
 
   function lock() {
@@ -1687,6 +1713,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {weeksOfYear.weeks_of_year.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.week}>{r.week} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void windowsRetention(); }}
+            >
+              <button type="submit" disabled={windowsBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {windowsBusy ? 'Judging…' : 'By retention window'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which age bands create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {windows?.windows ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{windows.windows.summary ?? 'Retention windows judged.'}</p>
+                {windows.windows.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {windows.windows.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.window}>{r.window}: {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}

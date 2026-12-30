@@ -5397,6 +5397,165 @@ mod week_of_year_tests {
     }
 }
 
+/// Retention-window age bands, youngest first, future and
+/// unknown last: how close each band sits to the hot and
+/// archive windows, so cold pressure is visible before it
+/// crosses a policy boundary.
+pub const RETENTION_WINDOWS: [&str; 10] = ["0-1d", "2-7d", "8-14d", "15-30d", "31-90d", "91-180d", "181-365d", "366d+", "future", "unknown"];
+
+/// Age-band index for a posted-at timestamp at `now_secs`.
+/// Future timestamps (clock skew) get their own band and
+/// unknown age stays last; both stay protected by judge().
+pub fn retention_window(posted_at_secs: Option<i64>, now_secs: i64) -> usize {
+    let Some(posted) = posted_at_secs else { return 9; };
+    if posted > now_secs { return 8; }
+    let age_days = (now_secs - posted) / SECS_PER_DAY;
+    match age_days {
+        0..=1 => 0,
+        2..=7 => 1,
+        8..=14 => 2,
+        15..=30 => 3,
+        31..=90 => 4,
+        91..=180 => 5,
+        181..=365 => 6,
+        _ => 7,
+    }
+}
+
+/// One retention-window band's rows split by current fate,
+/// protected share named, mirroring the week-of-year split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionWindowRow {
+    pub window: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl RetentionWindowRow {
+    pub fn total(&self) -> usize { self.keep + self.archive + self.purge_candidates }
+    pub fn cold(&self) -> usize { self.archive + self.purge_candidates }
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 { 0 } else { self.cold() * 1000 / self.total() }
+    }
+}
+
+/// The store split by retention-window age band under the
+/// live policy. Fixed youngest-first order, unknown last.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionWindows {
+    pub rows: Vec<RetentionWindowRow>,
+}
+
+impl RetentionWindows {
+    pub fn total(&self) -> usize { self.rows.iter().map(RetentionWindowRow::total).sum() }
+    pub fn cold(&self) -> usize { self.rows.iter().map(RetentionWindowRow::cold).sum() }
+    pub fn protected(&self) -> usize { self.rows.iter().map(|r| r.protected).sum() }
+    /// Band with most cold rows; ties keep the youngest.
+    pub fn coldest_window(&self) -> Option<&RetentionWindowRow> {
+        self.rows.iter().filter(|r| r.cold() > 0).fold(None, |best: Option<&RetentionWindowRow>, row| match best {
+            Some(current) if current.cold() >= row.cold() => Some(current),
+            _ => Some(row),
+        })
+    }
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention windows: store is empty".to_string();
+        }
+        let coldest = self.coldest_window()
+            .map(|r| format!("; coldest {} with {} cold", r.window, r.cold()))
+            .unwrap_or_default();
+        format!("retention windows: {} messages by age band, {} protected, {} cold{}", self.total(), self.protected(), self.cold(), coldest)
+    }
+}
+
+/// Bucket every live row by retention-window age band and
+/// current fate. Pure, fixed youngest-first order with
+/// future/unknown last, deletes nothing.
+pub fn retention_windows(rows: &[LiveRow], policy: Policy, now_secs: i64) -> RetentionWindows {
+    let mut out: Vec<RetentionWindowRow> = RETENTION_WINDOWS.iter().map(|window| RetentionWindowRow {
+        window, keep: 0, archive: 0, purge_candidates: 0, protected: 0,
+    }).collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = retention_window(row.posted_at_secs, now_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(reason, Reason::OwnerAuthored | Reason::Pinned | Reason::HasReplies | Reason::AgeUnknown) {
+            out[index].protected += 1;
+        }
+    }
+    RetentionWindows { rows: out }
+}
+
+#[cfg(test)]
+mod retention_window_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn row(id: i64, agent: &str, age_days: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "rewrite-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: age_days.map(|d| NOW - d * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn retention_windows_split_by_age_band_and_fate() {
+        assert_eq!(retention_window(Some(NOW), NOW), 0);
+        assert_eq!(retention_window(Some(NOW - 14 * SECS_PER_DAY), NOW), 2);
+        assert_eq!(retention_window(Some(NOW - 15 * SECS_PER_DAY), NOW), 3);
+        assert_eq!(retention_window(Some(NOW + SECS_PER_DAY), NOW), 8);
+        assert_eq!(retention_window(None, NOW), 9);
+        let rows = [
+            row(1, "you", Some(400)),
+            row(2, "brainGAS-api", Some(20)),
+            row(3, "brainGAS-qa", Some(200)),
+            row(4, "brainGAS-db", None),
+        ];
+        let judged = retention_windows(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows.len(), 10);
+        assert_eq!(judged.rows[3].window, "15-30d");
+        assert_eq!(judged.rows[3].archive, 1);
+        assert_eq!(judged.rows[6].purge_candidates, 1);
+        assert_eq!(judged.rows[7].protected, 1);
+        assert_eq!(judged.rows[9].window, "unknown");
+        assert_eq!(judged.rows[9].keep, 1);
+        assert_eq!(judged.coldest_window().map(|r| r.window), Some("15-30d"));
+        assert!(judged.summary_line().contains("4 messages by age band"));
+    }
+
+    #[test]
+    fn empty_store_retention_windows_are_honest_zeroes() {
+        let judged = retention_windows(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 10);
+        assert_eq!(judged.rows[9].window, "unknown");
+        assert!(judged.coldest_window().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
