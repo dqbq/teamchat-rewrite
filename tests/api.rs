@@ -68,3 +68,11 @@ async fn owner_session_is_not_minted_without_proof(app: Application) {
         .await
         .assert_forbidden();
 }
+
+#[laravel::test]
+async fn legacy_import_requires_owner_proof(app: Application) {
+    app.post("/api/import/legacy")
+        .json(json!({ "rows": [] }))
+        .await
+        .assert_forbidden();
+}
