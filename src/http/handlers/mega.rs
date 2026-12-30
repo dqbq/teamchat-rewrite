@@ -2,8 +2,8 @@
 //! owner-only response. Hardware/system data is the owner's alone,
 //! so this endpoint requires owner proof (token or active session)
 //! before any /proc file is read — same gate as legacy import.
-//! Software layer (rooms/agents/tasks/CI) joins this response in a
-//! later slice; the shape reserves its key from the start.
+//! Software layer tallies rooms/agents/tasks from the seeded
+//! roster; CI state joins in a later slice.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,7 @@ use crate::domain::hardware;
 use crate::domain::io;
 use crate::domain::owner::token_proves_owner;
 use crate::domain::session_token;
+use crate::domain::software;
 use crate::domain::system;
 
 fn read_proc(name: &str) -> String {
@@ -84,6 +85,19 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
         })
         .collect();
 
+    let sw = software::summary();
+    let sw_health = match software::health(&sw) {
+        software::SoftwareHealth::Ok => "ok",
+        software::SoftwareHealth::Warn => "warn",
+        software::SoftwareHealth::Critical => "critical",
+    };
+    let room_rows: Vec<Value> = software::room_rows()
+        .iter()
+        .map(|(name, agents, tasks)| {
+            json!({ "room": name, "agents": agents, "tasks": tasks })
+        })
+        .collect();
+
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -108,7 +122,17 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 "memory_health": memory.map(|m| health_name(system::memory_health(&m))),
                 "load_health": load.map(|l| health_name(system::load_health(&l, cpus))),
             },
-            "software": null,
+            "software": {
+                "rooms": sw.rooms,
+                "agents": sw.agents,
+                "tasks_total": sw.tasks_total,
+                "tasks_working": sw.tasks_working,
+                "tasks_open": sw.tasks_open,
+                "tasks_other": sw.tasks_other,
+                "health": sw_health,
+                "line_gate": software::LINE_GATE,
+                "room_rows": room_rows,
+            },
         })),
     ))
 }
