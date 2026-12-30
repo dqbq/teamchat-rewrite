@@ -1360,3 +1360,55 @@ pub async fn minutes_of_hour(request: Request) -> laravel::Result<(StatusCode, J
         })),
     ))
 }
+
+/// Judge the store split by UTC second of minute under the
+/// live policy: which seconds create cold pressure,
+/// protected share per second. Owner-only, counts only,
+/// deletes nothing.
+pub async fn seconds_of_minute(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::seconds_of_minute(&rows, policy, now);
+    let second_rows: Vec<Value> = judged
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "second": row.second,
+                "total": row.total(),
+                "keep": row.keep,
+                "archive": row.archive,
+                "purge_candidates": row.purge_candidates,
+                "protected": row.protected,
+                "cold": row.cold(),
+                "cold_permille": row.cold_permille(),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "seconds_of_minute": {
+                "total": judged.total(),
+                "protected": judged.protected(),
+                "cold": judged.cold(),
+                "coldest_second": judged.coldest_second().map(|r| r.second),
+                "rows": second_rows,
+                "summary": judged.summary_line(),
+            },
+        })),
+    ))
+}

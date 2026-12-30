@@ -4792,6 +4792,207 @@ mod minute_of_hour_tests {
     }
 }
 
+/// UTC seconds of minute for the posted-at split, 00 first,
+/// unknown last: which seconds create cold pressure.
+pub const SECONDS_OF_MINUTE: [&str; 61] = [
+    "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14",
+    "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29",
+    "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44",
+    "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59",
+    "unknown",
+];
+
+/// Second-of-hour index for a posted-at timestamp (UTC,
+/// second 00 = 0). Unknown age lands in its own bucket
+/// and stays protected.
+pub fn second_of_minute(posted_at_secs: Option<i64>) -> usize {
+    let Some(secs) = posted_at_secs else {
+        return 60;
+    };
+    secs.rem_euclid(60) as usize
+}
+
+/// One UTC second-of-minute's rows split by current fate,
+/// protected share named, mirroring the day-of-month split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondOfMinuteRow {
+    pub second: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl SecondOfMinuteRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC second of minute under the live
+/// policy. Fixed 00-first order, unknown always last.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondsOfMinute {
+    pub rows: Vec<SecondOfMinuteRow>,
+}
+
+impl SecondsOfMinute {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(SecondOfMinuteRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(SecondOfMinuteRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Second with most cold rows; ties keep the earliest.
+    pub fn coldest_second(&self) -> Option<&SecondOfMinuteRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&SecondOfMinuteRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention seconds-of-minute: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_second()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.second, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention seconds-of-minute: {} messages by UTC second of minute, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC second of minute and current
+/// fate. Pure, fixed 00-first order with unknown last,
+/// deletes nothing.
+pub fn seconds_of_minute(rows: &[LiveRow], policy: Policy, now_secs: i64) -> SecondsOfMinute {
+    let mut out: Vec<SecondOfMinuteRow> = SECONDS_OF_MINUTE
+        .iter()
+        .map(|second| SecondOfMinuteRow {
+            second,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = second_of_minute(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    SecondsOfMinute { rows: out }
+}
+
+#[cfg(test)]
+mod second_of_minute_tests {
+    use super::*;
+
+    // 2026-12-30 00:00:00 UTC.
+    const DECEMBER: i64 = 1_798_588_800;
+    const NOW: i64 = DECEMBER + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn seconds_of_minute_split_by_utc_second_and_fate() {
+        assert_eq!(second_of_minute(Some(0)), 0);
+        assert_eq!(second_of_minute(Some(DECEMBER + 15)), 15);
+        assert_eq!(second_of_minute(Some(DECEMBER + 59 * 60 + 59)), 59);
+        assert_eq!(second_of_minute(None), 60);
+        let rows = [
+            row(1, "you", Some(DECEMBER + 15)),
+            row(2, "theorem-137", Some(DECEMBER + 30)),
+            row(3, "ui-73", Some(DECEMBER + 60 + 30)),
+            row(4, "db-73", None),
+        ];
+        let judged = seconds_of_minute(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows.len(), 61);
+        assert_eq!(judged.rows[15].second, "15");
+        assert_eq!(judged.rows[15].protected, 1);
+        assert_eq!(judged.rows[30].second, "30");
+        assert_eq!(judged.rows[30].purge_candidates, 2);
+        assert_eq!(judged.rows[30].cold_permille(), 1000);
+        assert_eq!(judged.rows[60].second, "unknown");
+        assert_eq!(judged.rows[60].keep, 1);
+        assert_eq!(judged.coldest_second().map(|r| r.second), Some("30"));
+        assert!(judged
+            .summary_line()
+            .contains("4 messages by UTC second of minute"));
+    }
+
+    #[test]
+    fn empty_store_seconds_of_minute_are_honest_zeroes() {
+        let judged = seconds_of_minute(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 61);
+        assert_eq!(judged.rows[60].second, "unknown");
+        assert!(judged.coldest_second().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
