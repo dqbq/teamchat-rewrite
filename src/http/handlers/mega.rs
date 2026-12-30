@@ -17,6 +17,7 @@ use crate::domain::owner::token_proves_owner;
 use crate::domain::session_token;
 use crate::domain::software;
 use crate::domain::system;
+use crate::domain::thresholds;
 
 fn read_proc(name: &str) -> String {
     std::fs::read_to_string(format!("/proc/{name}")).unwrap_or_default()
@@ -86,6 +87,21 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
         })
         .collect();
 
+    let io_errors: u64 = io::parse_net_dev(&read_proc("net/dev"))
+        .iter()
+        .map(|n| n.rx_errors.saturating_add(n.tx_errors))
+        .sum();
+    // Single sample: no earlier CPU sample held, so busy percent
+    // is honestly unknown here, never fabricated from boot ticks.
+    let levels = thresholds::judge(
+        None,
+        memory.map(|m| m.used_percent()),
+        load.map(|l| l.one),
+        hardware::parse_procs_running(&stat),
+        cpus,
+        io_errors,
+    );
+    let gate = software::stamped_gate_progress();
     let sw = software::summary();
     let ci_state = ci::from_env();
     let sw_health = match software::health(&sw) {
@@ -115,6 +131,15 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 "memory_used_percent": memory.map(|m| m.used_percent()),
                 "disks": disks,
                 "networks": networks,
+                "thresholds": {
+                    "cpu": levels.cpu.label(),
+                    "memory": levels.memory.label(),
+                    "load": levels.load.label(),
+                    "procs": levels.procs.label(),
+                    "io_errors": levels.io_errors.label(),
+                    "io_error_total": io_errors,
+                    "overall": levels.overall().label(),
+                },
             },
             "system": {
                 "load_one": load.map(|l| l.one),
@@ -133,6 +158,10 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 "tasks_other": sw.tasks_other,
                 "health": sw_health,
                 "line_gate": software::LINE_GATE,
+                "lines_stamped": gate.map(|g| g.lines),
+                "lines_remaining": gate.map(|g| g.remaining),
+                "line_gate_percent": gate.map(|g| g.percent),
+                "version_claim_allowed": gate.map(|g| g.claim_allowed).unwrap_or(false),
                 "ci": {
                     "label": ci_state.label(),
                     "green": ci_state.is_green(),

@@ -81,6 +81,18 @@ pub struct GateProgress {
     pub claim_allowed: bool,
 }
 
+/// Rust lines under src/ stamped by build.rs into this binary.
+/// `None` only if the stamp is missing or unparsable — the
+/// dashboard must then show unknown, never a guessed count.
+pub fn stamped_lines() -> Option<u64> {
+    option_env!("TEAMCHAT_RS_LINES")?.parse().ok()
+}
+
+/// Gate progress for this exact binary, from the build stamp.
+pub fn stamped_gate_progress() -> Option<GateProgress> {
+    stamped_lines().map(gate_progress)
+}
+
 pub fn gate_progress(lines: u64) -> GateProgress {
     let remaining = LINE_GATE.saturating_sub(lines);
     let percent = if LINE_GATE == 0 {
