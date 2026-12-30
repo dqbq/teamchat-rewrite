@@ -364,6 +364,7 @@ pub struct LiveRow {
     pub id: i64,
     pub room: String,
     pub agent_name: String,
+    pub pinned: bool,
     pub reply_count: u32,
     pub posted_at_secs: Option<i64>,
 }
@@ -379,16 +380,15 @@ pub fn author_for(agent_name: &str) -> Author {
     }
 }
 
-/// Convert live rows to judgeable facts. Pinned is `false`
-/// for every row until the store grows a pin column — the
-/// handler reports that gap (`pinned_known: false`) rather
-/// than pretending pins were checked.
+/// Convert live rows to judgeable facts. Pinned comes from
+/// the store's pin column (migration 000002, default false),
+/// so a pinned row is kept however old it is.
 pub fn facts_from_live(rows: &[LiveRow]) -> Vec<MessageFacts> {
     rows.iter()
         .map(|row| MessageFacts {
             id: row.id,
             author: author_for(&row.agent_name),
-            pinned: false,
+            pinned: row.pinned,
             reply_count: row.reply_count,
             posted_at_secs: row.posted_at_secs,
         })
@@ -513,6 +513,7 @@ mod live_tests {
             id,
             room: room.to_string(),
             agent_name: agent.to_string(),
+            pinned: false,
             reply_count: replies,
             posted_at_secs: Some(1_800_000_000 - age_days * SECS_PER_DAY),
         }
@@ -544,6 +545,21 @@ mod live_tests {
         assert_eq!(tallies[2], (Reason::HasReplies, 1));
         assert_eq!(tallies[6], (Reason::PastArchiveWindow, 1));
         assert_eq!(tallies.iter().map(|(_, n)| n).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn pinned_live_row_is_kept_however_old() {
+        let mut pinned = row(5, "agi-lab", "theorem-83", 0, 900);
+        pinned.pinned = true;
+        let planned = plan_room(
+            &[pinned],
+            "agi-lab",
+            Policy::default(),
+            1_800_000_000,
+        );
+        assert_eq!(planned.keep, 1);
+        assert_eq!(planned.purge_candidates, 0);
+        assert_eq!(reason_tallies(&planned)[1], (Reason::Pinned, 1));
     }
 
     #[test]
