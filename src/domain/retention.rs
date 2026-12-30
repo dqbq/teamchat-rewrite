@@ -4377,6 +4377,220 @@ mod era_tests {
     }
 }
 
+/// UTC days of month for the posted-at split, 01 first,
+/// unknown last: which month-days create cold pressure.
+pub const DAYS_OF_MONTH: [&str; 32] = [
+    "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15",
+    "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
+    "31", "unknown",
+];
+
+/// Day-of-month index for a posted-at timestamp (UTC,
+/// day 01 = 0). Civil-from-days (Howard Hinnant's
+/// algorithm), the same derivation month() uses, so the
+/// two splits can never disagree. Unknown age lands in
+/// its own bucket and stays protected.
+pub fn day_of_month(posted_at_secs: Option<i64>) -> usize {
+    let Some(secs) = posted_at_secs else {
+        return 31;
+    };
+    let z = secs.div_euclid(SECS_PER_DAY) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    (day - 1) as usize
+}
+
+/// One UTC day-of-month's rows split by current fate,
+/// protected share named, mirroring the era split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DayOfMonthRow {
+    pub day: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl DayOfMonthRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC day of month under the live
+/// policy. Fixed 01-first order, unknown always last.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaysOfMonth {
+    pub rows: Vec<DayOfMonthRow>,
+}
+
+impl DaysOfMonth {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(DayOfMonthRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(DayOfMonthRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Day with most cold rows; ties keep the earliest day.
+    pub fn coldest_day(&self) -> Option<&DayOfMonthRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&DayOfMonthRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention days-of-month: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_day()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.day, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention days-of-month: {} messages by UTC day of month, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC day of month and current
+/// fate. Pure, fixed 01-first order with unknown last,
+/// deletes nothing.
+pub fn days_of_month(rows: &[LiveRow], policy: Policy, now_secs: i64) -> DaysOfMonth {
+    let mut out: Vec<DayOfMonthRow> = DAYS_OF_MONTH
+        .iter()
+        .map(|day| DayOfMonthRow {
+            day,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = day_of_month(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    DaysOfMonth { rows: out }
+}
+
+#[cfg(test)]
+mod day_of_month_tests {
+    use super::*;
+
+    // 2026-12-30 00:00:00 UTC.
+    const DECEMBER: i64 = 1_798_588_800;
+    // 2026-01-15 00:00:00 UTC.
+    const JANUARY: i64 = 1_768_435_200;
+    // 2024-02-29 00:00:00 UTC, leap day.
+    const LEAP_FEBRUARY: i64 = 1_709_164_800;
+    const NOW: i64 = DECEMBER + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn days_of_month_split_by_utc_day_and_fate() {
+        assert_eq!(day_of_month(Some(0)), 0); // epoch 1970-01-01
+        assert_eq!(day_of_month(Some(JANUARY)), 14);
+        assert_eq!(day_of_month(Some(LEAP_FEBRUARY)), 28);
+        assert_eq!(day_of_month(Some(DECEMBER)), 29);
+        assert_eq!(day_of_month(None), 31);
+        let rows = [
+            row(1, "you", Some(JANUARY)),
+            row(2, "theorem-135", Some(DECEMBER)),
+            row(3, "ui-71", Some(DECEMBER + 3_600)),
+            row(4, "db-71", None),
+        ];
+        let judged = days_of_month(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows.len(), 32);
+        assert_eq!(judged.rows[14].day, "15");
+        assert_eq!(judged.rows[14].protected, 1);
+        assert_eq!(judged.rows[29].day, "30");
+        assert_eq!(judged.rows[29].purge_candidates, 2);
+        assert_eq!(judged.rows[29].cold_permille(), 1000);
+        assert_eq!(judged.rows[31].day, "unknown");
+        assert_eq!(judged.rows[31].keep, 1);
+        assert_eq!(judged.coldest_day().map(|r| r.day), Some("30"));
+        assert!(judged
+            .summary_line()
+            .contains("4 messages by UTC day of month"));
+    }
+
+    #[test]
+    fn empty_store_days_of_month_are_honest_zeroes() {
+        let judged = days_of_month(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 32);
+        assert_eq!(judged.rows[31].day, "unknown");
+        assert!(judged.coldest_day().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.

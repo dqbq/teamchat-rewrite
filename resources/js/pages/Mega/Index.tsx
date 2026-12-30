@@ -311,6 +311,17 @@ type RetentionEras = {
   };
 };
 
+type RetentionDaysOfMonth = {
+  days_of_month?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_day?: string | null;
+    rows?: { day: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -410,6 +421,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [millenniaBusy, setMillenniaBusy] = useState(false);
   const [eras, setEras] = useState<RetentionEras | null>(null);
   const [erasBusy, setErasBusy] = useState(false);
+  const [daysOfMonth, setDaysOfMonth] = useState<RetentionDaysOfMonth | null>(null);
+  const [daysOfMonthBusy, setDaysOfMonthBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -443,6 +456,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setCenturies(null);
         setMillennia(null);
         setEras(null);
+        setDaysOfMonth(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -789,6 +803,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.eras?.summary ?? 'Retention eras judged. Nothing deleted.');
   }
 
+  async function daysOfMonthRetention() {
+    if (!session || daysOfMonthBusy) return;
+    setDaysOfMonthBusy(true);
+    const result = await postOwnerJson<RetentionDaysOfMonth>('/api/owner/retention/days-of-month', session, {});
+    setDaysOfMonthBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setDaysOfMonth(result.data);
+    setStatus(result.data.days_of_month?.summary ?? 'Retention days-of-month judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -814,6 +841,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setCenturies(null);
         setMillennia(null);
         setEras(null);
+        setDaysOfMonth(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1441,6 +1469,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {eras.eras.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.era}>{r.era} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void daysOfMonthRetention(); }}
+            >
+              <button type="submit" disabled={daysOfMonthBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {daysOfMonthBusy ? 'Judging…' : 'By day-of-month'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC days of month create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {daysOfMonth?.days_of_month ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{daysOfMonth.days_of_month.summary ?? 'Days-of-month judged.'}</p>
+                {daysOfMonth.days_of_month.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {daysOfMonth.days_of_month.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.day}>{r.day} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
