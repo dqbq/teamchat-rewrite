@@ -3121,6 +3121,222 @@ mod year_tests {
     }
 }
 
+/// One UTC decade's rows split by current fate, protected
+/// share named, mirroring the year split. The label is the
+/// decade ("2020s") or "unknown".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecadeRow {
+    pub decade: String,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl DecadeRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC decade under the live policy.
+/// Decades present in the store, ascending, unknown always
+/// last and never bucketed into an epoch decade. Counts
+/// only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decades {
+    pub rows: Vec<DecadeRow>,
+}
+
+impl Decades {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(DecadeRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(DecadeRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Decade with most cold rows; ties keep earliest decade.
+    pub fn coldest_decade(&self) -> Option<&DecadeRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&DecadeRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention decades: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_decade()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.decade, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention decades: {} messages by UTC decade, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC decade and current fate,
+/// deriving the decade from the same year split so the two
+/// can never disagree. Pure, ascending decades with unknown
+/// last, deletes nothing.
+pub fn decades(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Decades {
+    let mut out: Vec<DecadeRow> = Vec::new();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let label = match year(row.posted_at_secs) {
+            Some(y) => format!("{}s", y.div_euclid(10) * 10),
+            None => "unknown".to_string(),
+        };
+        let index = match out.iter().position(|r| r.decade == label) {
+            Some(i) => i,
+            None => {
+                out.push(DecadeRow {
+                    decade: label,
+                    keep: 0,
+                    archive: 0,
+                    purge_candidates: 0,
+                    protected: 0,
+                });
+                out.len() - 1
+            }
+        };
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    if !out.iter().any(|r| r.decade == "unknown") {
+        out.push(DecadeRow {
+            decade: "unknown".to_string(),
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        });
+    }
+    out.sort_by(|a, b| match (a.decade.as_str(), b.decade.as_str()) {
+        ("unknown", "unknown") => std::cmp::Ordering::Equal,
+        ("unknown", _) => std::cmp::Ordering::Greater,
+        (_, "unknown") => std::cmp::Ordering::Less,
+        _ => a
+            .decade
+            .trim_end_matches('s')
+            .parse::<i64>()
+            .unwrap_or(0)
+            .cmp(&b.decade.trim_end_matches('s').parse::<i64>().unwrap_or(0)),
+    });
+    Decades { rows: out }
+}
+
+#[cfg(test)]
+mod decade_tests {
+    use super::*;
+
+    // 2026-12-30 00:00:00 UTC.
+    const DECEMBER: i64 = 1_798_588_800;
+    // 2030-01-01 00:00:00 UTC, first instant of the 2030s.
+    const DECADE_START: i64 = 1_893_456_000;
+    const NOW: i64 = DECEMBER + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn decades_split_by_utc_decade_and_fate() {
+        let rows = [
+            row(1, "you", Some(0)),
+            row(2, "theorem-119", Some(DECEMBER)),
+            row(3, "ui-61", Some(DECADE_START - SECS_PER_DAY)),
+            row(4, "api-61", Some(DECADE_START)),
+            row(5, "db-61", None),
+        ];
+        let judged = decades(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 5);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.rows[0].decade, "1970s");
+        assert_eq!(judged.rows[0].protected, 1);
+        assert_eq!(judged.rows[1].decade, "2020s");
+        assert_eq!(judged.rows[1].total(), 2);
+        assert_eq!(judged.rows[1].purge_candidates, 1);
+        assert_eq!(judged.rows[1].keep, 1);
+        assert_eq!(judged.rows[1].cold_permille(), 500);
+        assert_eq!(judged.cold(), 1);
+        assert_eq!(judged.rows[2].decade, "2030s");
+        assert_eq!(judged.rows[2].keep, 1);
+        assert_eq!(judged.rows[3].decade, "unknown");
+        assert_eq!(judged.rows[3].keep, 1);
+        assert_eq!(
+            judged.coldest_decade().map(|r| r.decade.as_str()),
+            Some("2020s")
+        );
+        assert!(judged
+            .summary_line()
+            .contains("5 messages by UTC decade"));
+    }
+
+    #[test]
+    fn empty_store_decades_are_honest_zeroes() {
+        let judged = decades(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 1);
+        assert_eq!(judged.rows[0].decade, "unknown");
+        assert!(judged.coldest_decade().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
