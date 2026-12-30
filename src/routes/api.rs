@@ -2,7 +2,7 @@ use laravel::prelude::*;
 use serde_json::json;
 
 use crate::domain::roster::{AGENTS, TASKS};
-use crate::http::handlers::{legacy_import, messages, owner_session};
+use crate::http::handlers::{composer, legacy_import, messages, owner_session};
 
 pub fn routes(route: &mut Router) {
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION, "app": "teamchat-rewrite" })));
@@ -17,6 +17,7 @@ pub fn routes(route: &mut Router) {
     });
     route.get("/rooms/{room}/messages", messages::index);
     route.post("/rooms/{room}/messages", messages::store);
+    route.post("/rooms/{room}/composer/preview", composer::store);
     route.post("/owner/session", owner_session::store);
     route.post("/import/legacy", legacy_import::store);
     route.get("/tasks", async || {

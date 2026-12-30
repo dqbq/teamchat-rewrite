@@ -62,6 +62,68 @@ async fn reserved_names_cannot_post_without_owner_proof(app: Application) {
 }
 
 #[laravel::test]
+async fn composer_preview_decides_draft_state_without_posting(app: Application) {
+    app.post("/api/rooms/agi-lab/composer/preview")
+        .json(json!({ "body": "  @brainGAS status?  " }))
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "room": "agi-lab",
+            "normalized": "@brainGAS status?",
+            "state": "ready",
+            "can_send": true,
+            "hint": "ready to send",
+            "bytes": 17,
+            "bytes_left": 8175,
+            "lines": 1,
+            "mentions": ["braingas"],
+            "reply_preview": null,
+            "reply_found": false,
+        }));
+    app.post("/api/rooms/agi-lab/composer/preview")
+        .json(json!({ "body": "   " }))
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "room": "agi-lab",
+            "normalized": "",
+            "state": "empty",
+            "can_send": false,
+            "hint": "write a message",
+            "bytes": 0,
+            "bytes_left": 8192,
+            "lines": 0,
+            "mentions": [],
+            "reply_preview": null,
+            "reply_found": false,
+        }));
+    // Preview writes nothing: the timeline stays honestly empty.
+    app.get("/api/rooms/agi-lab/messages").await.assert_ok().assert_json(
+        json!({ "room": "agi-lab", "messages": [], "imported": false }),
+    );
+}
+
+#[laravel::test]
+async fn composer_preview_rejects_unknown_room_and_missing_reply_is_honest(
+    app: Application,
+) {
+    app.post("/api/rooms/nope-lab/composer/preview")
+        .json(json!({ "body": "hi" }))
+        .await
+        .assert_not_found();
+    app.post("/api/rooms/agi-lab/composer/preview")
+        .json(json!({ "body": "hi", "reply_to": 999 }))
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "room": "agi-lab",
+            "state": "ready",
+            "reply_preview": null,
+            "reply_found": false,
+        }));
+}
+
+#[laravel::test]
 async fn owner_session_is_not_minted_without_proof(app: Application) {
     app.post("/api/owner/session")
         .json(json!({}))
