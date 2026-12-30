@@ -9,6 +9,7 @@ pub struct Message {
     pub agent_id: u64,
     pub reply_to_id: Option<u64>,
     pub body: String,
+    pub pinned: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     #[belongs_to]
