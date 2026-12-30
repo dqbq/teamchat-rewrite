@@ -997,3 +997,55 @@ pub async fn decades(request: Request) -> laravel::Result<(StatusCode, Json<Valu
         })),
     ))
 }
+
+/// Judge the store split by UTC calendar half under the
+/// live policy: which half-years create cold pressure,
+/// protected share per half. Owner-only, counts only,
+/// deletes nothing.
+pub async fn halves(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::halves(&rows, policy, now);
+    let half_rows: Vec<Value> = judged
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "half": row.half,
+                "total": row.total(),
+                "keep": row.keep,
+                "archive": row.archive,
+                "purge_candidates": row.purge_candidates,
+                "protected": row.protected,
+                "cold": row.cold(),
+                "cold_permille": row.cold_permille(),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "halves": {
+                "total": judged.total(),
+                "protected": judged.protected(),
+                "cold": judged.cold(),
+                "coldest_half": judged.coldest_half().map(|r| r.half),
+                "rows": half_rows,
+                "summary": judged.summary_line(),
+            },
+        })),
+    ))
+}

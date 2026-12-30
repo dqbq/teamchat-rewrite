@@ -3337,6 +3337,204 @@ mod decade_tests {
     }
 }
 
+/// UTC calendar halves for the posted-at split, H1
+/// (January-June) first, H2 (July-December), unknown last:
+/// which half-years create cold pressure.
+pub const HALVES: [&str; 3] = ["h1", "h2", "unknown"];
+
+/// Half index for a posted-at timestamp (UTC), derived from
+/// the same month split so the two can never disagree.
+/// Unknown age lands in its own bucket and stays protected.
+pub fn half(posted_at_secs: Option<i64>) -> usize {
+    match month(posted_at_secs) {
+        0..=5 => 0,
+        6..=11 => 1,
+        _ => 2,
+    }
+}
+
+/// One UTC calendar half's rows split by current fate,
+/// protected share named, mirroring the quarter split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HalfRow {
+    pub half: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl HalfRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC calendar half under the live
+/// policy. H1 + H2 + unknown always sums to the live rows.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Halves {
+    pub rows: Vec<HalfRow>,
+}
+
+impl Halves {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(HalfRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(HalfRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Half with most cold rows; ties keep H1 first.
+    pub fn coldest_half(&self) -> Option<&HalfRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&HalfRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention halves: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_half()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.half, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention halves: {} messages by UTC calendar half, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC calendar half and current
+/// fate. Pure, fixed H1-first order, deletes nothing.
+pub fn halves(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Halves {
+    let mut out: Vec<HalfRow> = HALVES
+        .iter()
+        .map(|half| HalfRow {
+            half,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = half(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    Halves { rows: out }
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::*;
+
+    // 2026-06-30 00:00:00 UTC, last day of H1.
+    const JUNE_END: i64 = 1_782_777_600;
+    // 2026-12-30 00:00:00 UTC.
+    const DECEMBER: i64 = 1_798_588_800;
+    const NOW: i64 = DECEMBER + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn halves_split_by_utc_half_and_fate() {
+        let rows = [
+            row(1, "you", Some(0)),
+            row(2, "theorem-121", Some(JUNE_END)),
+            row(3, "ui-62", Some(JUNE_END + SECS_PER_DAY)),
+            row(4, "api-62", Some(DECEMBER)),
+            row(5, "db-62", None),
+        ];
+        let judged = halves(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 5);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.rows[0].half, "h1");
+        assert_eq!(judged.rows[0].total(), 2);
+        assert_eq!(judged.rows[0].protected, 1);
+        assert_eq!(judged.rows[1].half, "h2");
+        assert_eq!(judged.rows[1].total(), 2);
+        assert_eq!(judged.rows[0].purge_candidates, 1);
+        assert_eq!(judged.rows[0].cold_permille(), 500);
+        assert_eq!(judged.rows[1].purge_candidates, 2);
+        assert_eq!(judged.rows[1].cold_permille(), 1000);
+        assert_eq!(judged.cold(), 3);
+        assert_eq!(judged.rows[2].half, "unknown");
+        assert_eq!(judged.rows[2].keep, 1);
+        assert_eq!(judged.coldest_half().map(|r| r.half), Some("h2"));
+        assert!(judged
+            .summary_line()
+            .contains("5 messages by UTC calendar half"));
+    }
+
+    #[test]
+    fn empty_store_halves_are_honest_zeroes() {
+        let judged = halves(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 3);
+        assert_eq!(judged.rows[2].half, "unknown");
+        assert!(judged.coldest_half().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.

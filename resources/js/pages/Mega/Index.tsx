@@ -256,6 +256,17 @@ type RetentionDecades = {
   };
 };
 
+type RetentionHalves = {
+  halves?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_half?: string | null;
+    rows?: { half: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -345,6 +356,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [yearsBusy, setYearsBusy] = useState(false);
   const [decades, setDecades] = useState<RetentionDecades | null>(null);
   const [decadesBusy, setDecadesBusy] = useState(false);
+  const [halves, setHalves] = useState<RetentionHalves | null>(null);
+  const [halvesBusy, setHalvesBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -373,6 +386,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setQuarters(null);
         setYears(null);
         setDecades(null);
+        setHalves(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -654,6 +668,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.decades?.summary ?? 'Retention decades judged. Nothing deleted.');
   }
 
+  async function halvesRetention() {
+    if (!session || halvesBusy) return;
+    setHalvesBusy(true);
+    const result = await postOwnerJson<RetentionHalves>('/api/owner/retention/halves', session, {});
+    setHalvesBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setHalves(result.data);
+    setStatus(result.data.halves?.summary ?? 'Retention halves judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -674,6 +701,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setQuarters(null);
         setYears(null);
         setDecades(null);
+        setHalves(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1196,6 +1224,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {decades.decades.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.decade}>{r.decade} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void halvesRetention(); }}
+            >
+              <button type="submit" disabled={halvesBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {halvesBusy ? 'Judging…' : 'By half'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC half-years (H1 Jan-Jun, H2 Jul-Dec) create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {halves?.halves ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{halves.halves.summary ?? 'Halves judged.'}</p>
+                {halves.halves.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {halves.halves.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.half}>{r.half} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
