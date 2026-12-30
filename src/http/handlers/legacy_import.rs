@@ -38,7 +38,7 @@ pub struct LegacyRow {
     reply_to_old_id: u64,
 }
 
-#[laravel::input]
+#[derive(Deserialize)]
 pub struct ImportRequest {
     rows: Vec<LegacyRow>,
     #[serde(default)]
