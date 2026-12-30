@@ -1,7 +1,8 @@
 //! Retention plan API: what would leave the hot rooms, and
 //! why — owner-only, deletes nothing: `index` plans under the
 //! live policy, `preview` judges a proposed policy against
-//! it and returns the delta — still plan only.
+//! it and returns the delta, `forecast` judges which rows
+//! cross a window within a horizon — still plan only.
 //!
 //! The plan is judged from live message-store rows: author
 //! name (owner rows keep forever), reply count (thread roots
@@ -210,6 +211,79 @@ pub async fn preview(request: Request) -> laravel::Result<(StatusCode, Json<Valu
                 "newly_kept_truncated": delta.newly_kept_ids.len() > PURGE_ID_CAP,
                 "summary": delta.summary_line(),
             },
+        })),
+    ))
+}
+
+#[laravel::input]
+pub struct RetentionForecast {
+    #[serde(default)]
+    horizon_days: Option<i64>,
+}
+
+/// Judge which rows cross a retention window within the
+/// proposed horizon under the live policy. Owner proof
+/// first, exactly as `index`; a refused request reads
+/// nothing. Crossing ids are capped like purge ids, the
+/// horizon is clamped toward a sane window, and nothing is
+/// deleted or moved — this only answers "what leaves the
+/// hot rooms soon".
+pub async fn forecast(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let input: RetentionForecast = request.parse()?;
+    let (horizon_days, normalised) = retention::forecast_horizon(input.horizon_days);
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let facts = retention::facts_from_live(&rows);
+    let judged = retention::forecast(&facts, policy, now, horizon_days);
+    let rooms: Vec<Value> = retention::live_rooms(&rows)
+        .iter()
+        .map(|room| {
+            let room_rows: Vec<LiveRow> =
+                rows.iter().filter(|r| &r.room == room).cloned().collect();
+            let room_facts = retention::facts_from_live(&room_rows);
+            let room_forecast = retention::forecast(&room_facts, policy, now, horizon_days);
+            json!({
+                "room": room,
+                "crossing": room_forecast.crossing(),
+                "crossing_to_archive": room_forecast.crossing_to_archive_ids.len(),
+                "crossing_to_purge": room_forecast.crossing_to_purge_ids.len(),
+                "already_cold": room_forecast.already_cold,
+                "stays_hot": room_forecast.stays_hot,
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "normalised": normalised,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "forecast": {
+                "horizon_days": judged.horizon_days,
+                "crossing": judged.crossing(),
+                "crossing_to_archive": judged.crossing_to_archive_ids.len(),
+                "crossing_to_purge": judged.crossing_to_purge_ids.len(),
+                "crossing_to_archive_ids": judged.crossing_to_archive_ids.iter().take(PURGE_ID_CAP).collect::<Vec<_>>(),
+                "crossing_to_archive_truncated": judged.crossing_to_archive_ids.len() > PURGE_ID_CAP,
+                "crossing_to_purge_ids": judged.crossing_to_purge_ids.iter().take(PURGE_ID_CAP).collect::<Vec<_>>(),
+                "crossing_to_purge_truncated": judged.crossing_to_purge_ids.len() > PURGE_ID_CAP,
+                "already_cold": judged.already_cold,
+                "stays_hot": judged.stays_hot,
+                "next_crossing_secs": judged.next_crossing_secs,
+                "summary": judged.summary_line(),
+            },
+            "rooms": rooms,
         })),
     ))
 }

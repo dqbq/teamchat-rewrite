@@ -528,6 +528,219 @@ pub fn plan_delta(baseline: &Plan, proposed: &Plan) -> PlanDelta {
     delta
 }
 
+/// Default forecast horizon: one month ahead is the owner's
+/// planning cadence for what leaves the hot rooms soon.
+pub const DEFAULT_FORECAST_DAYS: i64 = 30;
+/// Widest forecast horizon: a year. Wider is a typo, and a
+/// typo must never silently become a planning window.
+pub const MAX_FORECAST_DAYS: i64 = 365;
+
+/// Judge a proposed forecast horizon from owner input.
+/// Missing means the default month; out-of-range values are
+/// clamped and the second return says whether clamping
+/// changed anything, so the dashboard shows the judged
+/// horizon, never the raw typo.
+pub fn forecast_horizon(horizon_days: Option<i64>) -> (i64, bool) {
+    let raw = horizon_days.unwrap_or(DEFAULT_FORECAST_DAYS);
+    let judged = raw.clamp(0, MAX_FORECAST_DAYS);
+    (judged, judged != raw)
+}
+
+/// What crosses a retention window within a horizon, judged
+/// by planning the same rows now and at `now + horizon`.
+/// Safety keeps (owner, pinned, replied, unknown age) can
+/// never cross, because `judge` keeps them at any time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forecast {
+    pub horizon_days: i64,
+    /// Kept now, archive (not purge) at the horizon.
+    pub crossing_to_archive_ids: Vec<i64>,
+    /// Not purge-candidate now, purge-candidate at horizon.
+    pub crossing_to_purge_ids: Vec<i64>,
+    /// Already archive or purge-candidate now.
+    pub already_cold: usize,
+    /// Kept now and still kept at the horizon.
+    pub stays_hot: usize,
+    /// Soonest future crossing time (unix secs), if any row
+    /// crosses after now — even beyond the horizon.
+    pub next_crossing_secs: Option<i64>,
+}
+
+impl Forecast {
+    pub fn crossing(&self) -> usize {
+        self.crossing_to_archive_ids.len() + self.crossing_to_purge_ids.len()
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.crossing() == 0 {
+            return format!(
+                "retention forecast: nothing crosses in the next {} days ({} already cold, {} stay hot)",
+                self.horizon_days, self.already_cold, self.stays_hot
+            );
+        }
+        format!(
+            "retention forecast: {} messages cross in the next {} days ({} to archive, {} to purge-candidate; {} already cold, {} stay hot)",
+            self.crossing(),
+            self.horizon_days,
+            self.crossing_to_archive_ids.len(),
+            self.crossing_to_purge_ids.len(),
+            self.already_cold,
+            self.stays_hot
+        )
+    }
+}
+
+/// When one message's fate next changes after `now_secs`, if
+/// ever. Safety keeps and unknown ages never cross; a purge
+/// candidate has nowhere colder to go. A hot message crosses
+/// at the hot window, an archived one at the archive window.
+pub fn next_crossing_secs(facts: &MessageFacts, policy: Policy, now_secs: i64) -> Option<i64> {
+    let (fate, _) = judge(facts, policy, now_secs);
+    let posted_at = facts.posted_at_secs?;
+    let window_days = match fate {
+        Fate::Keep => {
+            // Only a within-hot-window keep can cross later;
+            // every safety keep is forever.
+            if judge(facts, policy, i64::MAX / 2).0 == Fate::Keep {
+                return None;
+            }
+            policy.hot_days
+        }
+        Fate::Archive => policy.archive_days,
+        Fate::PurgeCandidate => return None,
+    };
+    let crossing = posted_at.saturating_add(window_days.saturating_mul(SECS_PER_DAY));
+    // Clock-skewed or already-passed crossings are not future
+    // events; report only crossings still ahead of now.
+    (crossing > now_secs).then_some(crossing)
+}
+
+/// Forecast crossings over a batch under the live policy.
+/// Pure: same rows, policy, now and horizon always give the
+/// same forecast, and nothing is deleted or moved.
+pub fn forecast(
+    messages: &[MessageFacts],
+    policy: Policy,
+    now_secs: i64,
+    horizon_days: i64,
+) -> Forecast {
+    let horizon_days = horizon_days.clamp(0, MAX_FORECAST_DAYS);
+    let then = now_secs.saturating_add(horizon_days.saturating_mul(SECS_PER_DAY));
+    let mut result = Forecast {
+        horizon_days,
+        crossing_to_archive_ids: Vec::new(),
+        crossing_to_purge_ids: Vec::new(),
+        already_cold: 0,
+        stays_hot: 0,
+        next_crossing_secs: None,
+    };
+    for facts in messages {
+        let now_fate = judge(facts, policy, now_secs).0;
+        let then_fate = judge(facts, policy, then).0;
+        match (now_fate, then_fate) {
+            (Fate::Keep, Fate::Keep) => result.stays_hot += 1,
+            (Fate::Keep, Fate::Archive) => result.crossing_to_archive_ids.push(facts.id),
+            (_, Fate::PurgeCandidate) if now_fate != Fate::PurgeCandidate => {
+                result.crossing_to_purge_ids.push(facts.id)
+            }
+            _ => {}
+        }
+        if now_fate != Fate::Keep {
+            result.already_cold += 1;
+        }
+        if let Some(crossing) = next_crossing_secs(facts, policy, now_secs) {
+            result.next_crossing_secs = Some(match result.next_crossing_secs {
+                Some(soonest) => soonest.min(crossing),
+                None => crossing,
+            });
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod forecast_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn facts(id: i64, age_days: i64) -> MessageFacts {
+        MessageFacts {
+            id,
+            author: Author::Agent,
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: Some(NOW - age_days * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn forecast_horizon_defaults_and_clamps() {
+        assert_eq!(forecast_horizon(None), (DEFAULT_FORECAST_DAYS, false));
+        assert_eq!(forecast_horizon(Some(7)), (7, false));
+        assert_eq!(forecast_horizon(Some(-5)), (0, true));
+        assert_eq!(
+            forecast_horizon(Some(99_999)),
+            (MAX_FORECAST_DAYS, true)
+        );
+    }
+
+    #[test]
+    fn forecast_splits_archive_and_purge_crossings() {
+        // Live policy: hot 14d, archive 180d. In 7 days the
+        // 10-day row reaches 17d (archive), the 175-day row
+        // reaches 182d (purge), the 200-day row is already
+        // purge, and the 1-day row stays hot at 8d.
+        let rows = [facts(1, 10), facts(2, 175), facts(3, 200), facts(4, 1)];
+        let judged = forecast(&rows, Policy::default(), NOW, 7);
+        assert_eq!(judged.crossing_to_archive_ids, vec![1]);
+        assert_eq!(judged.crossing_to_purge_ids, vec![2]);
+        assert_eq!(judged.already_cold, 2);
+        assert_eq!(judged.stays_hot, 1);
+    }
+
+    #[test]
+    fn forecast_safety_keeps_never_cross() {
+        let mut owner = facts(1, 10_000);
+        owner.author = Author::Owner;
+        let mut pinned = facts(2, 10_000);
+        pinned.pinned = true;
+        let mut replied = facts(3, 10_000);
+        replied.reply_count = 1;
+        let mut unknown = facts(4, 10_000);
+        unknown.posted_at_secs = None;
+        let rows = [owner, pinned, replied, unknown];
+        let judged = forecast(&rows, Policy::default(), NOW, MAX_FORECAST_DAYS);
+        assert_eq!(judged.crossing(), 0);
+        assert_eq!(judged.stays_hot, 4);
+        assert_eq!(judged.next_crossing_secs, None);
+    }
+
+    #[test]
+    fn forecast_empty_store_is_zeroes() {
+        let judged = forecast(&[], Policy::default(), NOW, 30);
+        assert_eq!(judged.crossing(), 0);
+        assert_eq!(judged.already_cold, 0);
+        assert_eq!(judged.stays_hot, 0);
+        assert!(judged.summary_line().contains("nothing crosses"));
+    }
+
+    #[test]
+    fn next_crossing_is_the_soonest_window_edge() {
+        // Age 13d under hot 14d crosses in exactly one day.
+        let row = facts(1, 13);
+        assert_eq!(
+            next_crossing_secs(&row, Policy::default(), NOW),
+            Some(NOW + SECS_PER_DAY)
+        );
+        // Already purge-candidate: nowhere colder to go.
+        assert_eq!(
+            next_crossing_secs(&facts(2, 200), Policy::default(), NOW),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 mod preview_tests {
     use super::*;

@@ -43,3 +43,13 @@ async fn retention_preview_is_refused_without_owner_proof(app: Application) {
         .assert_forbidden()
         .assert_json(json!({ "error": "owner proof required" }));
 }
+
+#[laravel::test]
+async fn retention_forecast_is_refused_without_owner_proof(app: Application) {
+    // Crossing ids are owner planning data: without proof the
+    // forecast reads no rows and returns no crossings.
+    app.post("/api/owner/retention/forecast")
+        .await
+        .assert_forbidden()
+        .assert_json(json!({ "error": "owner proof required" }));
+}

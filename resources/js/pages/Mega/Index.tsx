@@ -111,6 +111,21 @@ type RetentionPreview = {
   };
 };
 
+type RetentionForecast = {
+  normalised?: boolean;
+  forecast?: {
+    horizon_days?: number;
+    crossing?: number;
+    crossing_to_archive?: number;
+    crossing_to_purge?: number;
+    crossing_to_archive_ids?: number[];
+    crossing_to_purge_ids?: number[];
+    already_cold?: number;
+    stays_hot?: number;
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -172,6 +187,9 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [archiveDays, setArchiveDays] = useState('');
   const [preview, setPreview] = useState<RetentionPreview | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
+  const [horizonDays, setHorizonDays] = useState('');
+  const [forecast, setForecast] = useState<RetentionForecast | null>(null);
+  const [forecastBusy, setForecastBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -187,6 +205,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setRetention(null);
         setPinned(null);
         setPreview(null);
+        setForecast(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -241,6 +260,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setRetention(null);
         setPinned(null);
         setPreview(null);
+        setForecast(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -277,13 +297,34 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.delta?.summary ?? 'Retention preview judged. Nothing deleted.');
   }
 
+  async function forecastRetention() {
+    if (!session || forecastBusy) return;
+    const horizon = horizonDays.trim() === '' ? null : Number(horizonDays);
+    if (horizon != null && !Number.isInteger(horizon)) {
+      setStatus('Retention forecast needs whole days, or blank for 30 days.');
+      return;
+    }
+    setForecastBusy(true);
+    const result = await postOwnerJson<RetentionForecast>('/api/owner/retention/forecast', session, {
+      horizon_days: horizon,
+    });
+    setForecastBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setForecast(result.data);
+    setStatus(result.data.forecast?.summary ?? 'Retention forecast judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
     setMega(null);
     setRetention(null);
     setPinned(null);
-        setPreview(null);
+    setPreview(null);
+    setForecast(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -533,6 +574,25 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                 {preview.proposed_policy ? ` Judged windows: hot ${preview.proposed_policy.hot_days ?? '—'}d, archive ${preview.proposed_policy.archive_days ?? '—'}d${preview.normalised ? ' (normalised toward keeping)' : ''}.` : ''}
                 {preview.delta.newly_cold_ids?.length ? ` Newly cold: ${preview.delta.newly_cold_ids.slice(0, 10).map((id) => `#${id}`).join(', ')}.` : ''}
                 {preview.delta.newly_kept_ids?.length ? ` Newly kept: ${preview.delta.newly_kept_ids.slice(0, 10).map((id) => `#${id}`).join(', ')}.` : ''}
+              </p>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void forecastRetention(); }}
+            >
+              <label className="sr-only" htmlFor="mega-horizon-days">Forecast horizon days</label>
+              <input id="mega-horizon-days" inputMode="numeric" value={horizonDays} onChange={(e) => setHorizonDays(e.target.value)} placeholder="Horizon days" className="w-32 rounded-xl border border-[#232b4a] bg-[#0b0e1a] px-4 py-2 text-sm text-[#eef1ff]" />
+              <button type="submit" disabled={forecastBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {forecastBusy ? 'Judging…' : 'Forecast crossings'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Blank means 30 days. Forecast only — deletes nothing.</span>
+            </form>
+            {forecast?.forecast ? (
+              <p className="mt-3 text-sm text-[#c6cdea]">
+                {forecast.forecast.summary ?? 'Forecast judged.'}
+                {forecast.normalised ? ' Horizon normalised to a sane window.' : ''}
+                {forecast.forecast.crossing_to_archive_ids?.length ? ` To archive: ${forecast.forecast.crossing_to_archive_ids.slice(0, 10).map((id) => `#${id}`).join(', ')}.` : ''}
+                {forecast.forecast.crossing_to_purge_ids?.length ? ` To purge-candidate: ${forecast.forecast.crossing_to_purge_ids.slice(0, 10).map((id) => `#${id}`).join(', ')}.` : ''}
               </p>
             ) : null}
             {retention.plan.reasons?.length ? (

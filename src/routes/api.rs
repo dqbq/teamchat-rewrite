@@ -32,6 +32,7 @@ pub fn routes(route: &mut Router) {
     route.get("/owner/mega", mega::index);
     route.get("/owner/retention", retention::index);
     route.post("/owner/retention/preview", retention::preview);
+    route.post("/owner/retention/forecast", retention::forecast);
     route.get("/owner/pinned", pinned::index);
     route.post("/owner/pinned", pinned::store);
     route.post("/import/legacy", legacy_import::store);
