@@ -981,6 +981,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setMinutesOfHour(null);
         setSecondsOfMinute(null);
         setWeeksOfMonth(null);
+        setWeeksOfYear(null);
+        setWindows(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
