@@ -344,6 +344,17 @@ type RetentionSecondsOfMinute = {
   };
 };
 
+type RetentionWeeksOfYear = {
+  weeks_of_year?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_week?: string | null;
+    rows?: { week: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWeeksOfMonth = {
   weeks_of_month?: {
     total?: number;
@@ -462,6 +473,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [secondsOfMinuteBusy, setSecondsOfMinuteBusy] = useState(false);
   const [weeksOfMonth, setWeeksOfMonth] = useState<RetentionWeeksOfMonth | null>(null);
   const [weeksOfMonthBusy, setWeeksOfMonthBusy] = useState(false);
+  const [weeksOfYear, setWeeksOfYear] = useState<RetentionWeeksOfYear | null>(null);
+  const [weeksOfYearBusy, setWeeksOfYearBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -499,6 +512,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setMinutesOfHour(null);
         setSecondsOfMinute(null);
         setWeeksOfMonth(null);
+        setWeeksOfYear(null);
+        setWeeksOfYear(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -896,6 +911,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     }
     setWeeksOfMonth(result.data);
     setStatus(result.data.weeks_of_month?.summary ?? 'Retention weeks-of-month judged. Nothing deleted.');
+  }
+
+  async function weeksOfYearRetention() {
+    if (!session || weeksOfYearBusy) return;
+    setWeeksOfYearBusy(true);
+    const result = await postOwnerJson<RetentionWeeksOfYear>('/api/owner/retention/weeks-of-year', session, {});
+    setWeeksOfYearBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setWeeksOfYear(result.data);
+    setStatus(result.data.weeks_of_year?.summary ?? 'Retention weeks-of-year judged. Nothing deleted.');
   }
 
   function lock() {
@@ -1637,6 +1665,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                 {weeksOfMonth.weeks_of_month.rows?.some((r) => r.total > 0) ? (
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {weeksOfMonth.weeks_of_month.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.week}>{r.week} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void weeksOfYearRetention(); }}
+            >
+              <button type="submit" disabled={weeksOfYearBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {weeksOfYearBusy ? 'Judging…' : 'By week-of-year'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC ISO weeks of year create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {weeksOfYear?.weeks_of_year ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{weeksOfYear.weeks_of_year.summary ?? 'Weeks-of-year judged.'}</p>
+                {weeksOfYear.weeks_of_year.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {weeksOfYear.weeks_of_year.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.week}>{r.week} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>

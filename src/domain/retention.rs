@@ -5192,6 +5192,211 @@ mod week_of_month_tests {
     }
 }
 
+
+/// UTC ISO weeks of year for the posted-at split, 01 first,
+/// 53 last (only some years have one), unknown after:
+/// which year-weeks create cold pressure.
+pub const WEEKS_OF_YEAR: [&str; 54] = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "unknown"];
+
+/// ISO week-of-year index for a posted-at timestamp (UTC),
+/// 0 for week 01. The Thursday of the current week fixes
+/// the ISO year, so late-December / early-January rows land
+/// in week 52/53 or 01 exactly as ISO 8601 says, derived
+/// from weekday() and year() so splits never disagree.
+/// Unknown age lands in its own bucket and stays protected.
+pub fn week_of_year(posted_at_secs: Option<i64>) -> usize {
+    let Some(secs) = posted_at_secs else {
+        return 53;
+    };
+    let days = secs.div_euclid(SECS_PER_DAY);
+    let thursday = days + (3 - weekday(posted_at_secs) as i64);
+    let iso_year = year(Some(thursday * SECS_PER_DAY)).unwrap_or(1970);
+    let week = (thursday - days_from_civil(iso_year, 1, 1)) / 7;
+    week.clamp(0, 52) as usize
+}
+
+/// One UTC ISO week-of-year's rows split by current fate,
+/// protected share named, mirroring the week-of-month split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeekOfYearRow {
+    pub week: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl WeekOfYearRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC ISO week of year under the live
+/// policy. Fixed 01-first order, unknown always last.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeeksOfYear {
+    pub rows: Vec<WeekOfYearRow>,
+}
+
+impl WeeksOfYear {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(WeekOfYearRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(WeekOfYearRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Week with most cold rows; ties keep the earliest.
+    pub fn coldest_week(&self) -> Option<&WeekOfYearRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&WeekOfYearRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention weeks-of-year: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_week()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.week, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention weeks-of-year: {} messages by UTC ISO week of year, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC ISO week of year and current
+/// fate. Pure, fixed 01-first order with unknown last,
+/// deletes nothing.
+pub fn weeks_of_year(rows: &[LiveRow], policy: Policy, now_secs: i64) -> WeeksOfYear {
+    let mut out: Vec<WeekOfYearRow> = WEEKS_OF_YEAR
+        .iter()
+        .map(|week| WeekOfYearRow {
+            week,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = week_of_year(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    WeeksOfYear { rows: out }
+}
+
+#[cfg(test)]
+mod week_of_year_tests {
+    use super::*;
+
+    // 2026-12-01 00:00:00 UTC, a Tuesday in ISO week 49.
+    const DECEMBER_FIRST: i64 = 1_796_083_200;
+    const NOW: i64 = DECEMBER_FIRST + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "rewrite-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn weeks_of_year_split_by_utc_iso_week_and_fate() {
+        assert_eq!(week_of_year(Some(DECEMBER_FIRST)), 48);
+        assert_eq!(week_of_year(Some(DECEMBER_FIRST + 7 * SECS_PER_DAY)), 49);
+        // 2027-01-01 is a Friday in ISO 2026-W53.
+        assert_eq!(week_of_year(Some(DECEMBER_FIRST + 31 * SECS_PER_DAY)), 52);
+        assert_eq!(week_of_year(None), 53);
+        let rows = [
+            row(1, "you", Some(DECEMBER_FIRST)),
+            row(2, "brainGAS-api", Some(DECEMBER_FIRST + 7 * SECS_PER_DAY)),
+            row(3, "brainGAS-qa", Some(DECEMBER_FIRST + 8 * SECS_PER_DAY)),
+            row(4, "brainGAS-db", None),
+        ];
+        let judged = weeks_of_year(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows.len(), 54);
+        assert_eq!(judged.rows[48].week, "49");
+        assert_eq!(judged.rows[48].protected, 1);
+        assert_eq!(judged.rows[49].week, "50");
+        assert_eq!(judged.rows[49].purge_candidates, 2);
+        assert_eq!(judged.rows[49].cold_permille(), 1000);
+        assert_eq!(judged.rows[53].week, "unknown");
+        assert_eq!(judged.rows[53].keep, 1);
+        assert_eq!(judged.coldest_week().map(|r| r.week), Some("50"));
+        assert!(judged
+            .summary_line()
+            .contains("4 messages by UTC ISO week of year"));
+    }
+
+    #[test]
+    fn empty_store_weeks_of_year_are_honest_zeroes() {
+        let judged = weeks_of_year(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 54);
+        assert_eq!(judged.rows[53].week, "unknown");
+        assert!(judged.coldest_week().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
