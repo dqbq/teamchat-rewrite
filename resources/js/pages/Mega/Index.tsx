@@ -159,6 +159,16 @@ type RetentionAuthors = {
   };
 };
 
+type RetentionThreads = {
+  threads?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    rows?: { shape: string; total: number; keep: number; archive: number; purge_candidates: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -230,6 +240,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [cohortsBusy, setCohortsBusy] = useState(false);
   const [authors, setAuthors] = useState<RetentionAuthors | null>(null);
   const [authorsBusy, setAuthorsBusy] = useState(false);
+  const [threads, setThreads] = useState<RetentionThreads | null>(null);
+  const [threadsBusy, setThreadsBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -249,6 +261,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setTimeline(null);
         setCohorts(null);
         setAuthors(null);
+        setThreads(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -307,6 +320,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setTimeline(null);
         setCohorts(null);
         setAuthors(null);
+        setThreads(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -411,6 +425,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.authors?.summary ?? 'Retention authors judged. Nothing deleted.');
   }
 
+  async function threadsRetention() {
+    if (!session || threadsBusy) return;
+    setThreadsBusy(true);
+    const result = await postOwnerJson<RetentionThreads>('/api/owner/retention/threads', session, {});
+    setThreadsBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setThreads(result.data);
+    setStatus(result.data.threads?.summary ?? 'Retention threads judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -422,6 +449,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setTimeline(null);
         setCohorts(null);
         setAuthors(null);
+        setThreads(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -755,6 +783,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {authors.authors.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.name}>{r.name}: {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void threadsRetention(); }}
+            >
+              <button type="submit" disabled={threadsBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {threadsBusy ? 'Judging…' : 'By thread shape'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Owner, pinned, thread roots, plain. Counts only — deletes nothing.</span>
+            </form>
+            {threads?.threads ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{threads.threads.summary ?? 'Threads judged.'}</p>
+                {threads.threads.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {threads.threads.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.shape}>{r.shape}: {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates)</li>
                     ))}
                   </ul>
                 ) : null}

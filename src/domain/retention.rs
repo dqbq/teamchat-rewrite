@@ -1552,6 +1552,177 @@ mod author_tests {
     }
 }
 
+/// One thread shape's rows split by current fate. Shapes
+/// follow the safety priority in `judge`: owner first, then
+/// pinned, then thread roots with replies, then plain rows
+/// that age on their own. A pinned root counts once, as
+/// pinned — shapes never double-count a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadRow {
+    pub shape: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+}
+
+impl ThreadRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    fn blank(shape: &'static str) -> Self {
+        Self { shape, keep: 0, archive: 0, purge_candidates: 0 }
+    }
+
+    fn add(&mut self, fate: Fate) {
+        match fate {
+            Fate::Keep => self.keep += 1,
+            Fate::Archive => self.archive += 1,
+            Fate::PurgeCandidate => self.purge_candidates += 1,
+        }
+    }
+}
+
+/// The store split by thread shape under the live policy:
+/// how much is protected history (owner, pinned, thread
+/// roots) and how much is plain rows ageing into archive
+/// or purge-candidate pressure. Counts only, deletes
+/// nothing, exactly as authors and cohorts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Threads {
+    pub rows: Vec<ThreadRow>,
+}
+
+impl Threads {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(ThreadRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(ThreadRow::cold).sum()
+    }
+
+    /// Rows in a safety shape: owner, pinned or thread
+    /// root. These keep however old they are, so this is
+    /// the protected share of the store.
+    pub fn protected(&self) -> usize {
+        self.rows.iter().filter(|r| r.shape != "plain").map(ThreadRow::total).sum()
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention threads: store is empty".to_string();
+        }
+        format!(
+            "retention threads: {} messages, {} protected (owner/pinned/thread roots), {} cold",
+            self.total(),
+            self.protected(),
+            self.cold()
+        )
+    }
+}
+
+/// Bucket every live row by thread shape and current fate.
+/// Pure: same rows, policy and now always give the same
+/// split, and nothing is deleted or moved. Shape priority
+/// mirrors `judge`, so a row's shape explains its safety
+/// keep instead of hiding it inside an age band.
+pub fn threads(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Threads {
+    let mut shapes = vec![
+        ThreadRow::blank("owner"),
+        ThreadRow::blank("pinned"),
+        ThreadRow::blank("thread_root"),
+        ThreadRow::blank("plain"),
+    ];
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let fate = judge(&facts, policy, now_secs).0;
+        let index = if facts.author == Author::Owner {
+            0
+        } else if row.pinned {
+            1
+        } else if row.reply_count > 0 {
+            2
+        } else {
+            3
+        };
+        shapes[index].add(fate);
+    }
+    Threads { rows: shapes }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn row(id: i64, agent: &str, age_days: i64) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: Some(NOW - age_days * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn threads_split_by_shape_and_fate() {
+        // Live policy hot 14d / archive 180d: safety shapes
+        // keep however old, plain rows age into archive
+        // then purge-candidate.
+        let mut pinned = row(2, "lean-54", 900);
+        pinned.pinned = true;
+        pinned.reply_count = 3;
+        let mut root = row(3, "theorem-103", 900);
+        root.reply_count = 2;
+        let rows = [
+            row(1, "you", 900),
+            pinned,
+            root,
+            row(4, "audit-57", 1),
+            row(5, "audit-57", 30),
+            row(6, "audit-57", 300),
+        ];
+        let judged = threads(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 6);
+        assert_eq!(judged.protected(), 3);
+        assert_eq!(judged.rows[0].shape, "owner");
+        assert_eq!(judged.rows[0].keep, 1);
+        // Pinned root counts once, as pinned, never twice.
+        assert_eq!(judged.rows[1].total(), 1);
+        assert_eq!(judged.rows[1].keep, 1);
+        assert_eq!(judged.rows[2].total(), 1);
+        assert_eq!(judged.rows[2].keep, 1);
+        assert_eq!(judged.rows[3].keep, 1);
+        assert_eq!(judged.rows[3].archive, 1);
+        assert_eq!(judged.rows[3].purge_candidates, 1);
+        assert_eq!(judged.cold(), 2);
+        assert!(judged.summary_line().contains("6 messages, 3 protected"));
+    }
+
+    #[test]
+    fn empty_store_threads_are_honest_zeroes() {
+        let judged = threads(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.protected(), 0);
+        assert_eq!(judged.rows.len(), 4);
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
