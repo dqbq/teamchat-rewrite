@@ -126,6 +126,20 @@ type RetentionForecast = {
   };
 };
 
+type RetentionTimeline = {
+  normalised?: boolean;
+  timeline?: {
+    horizon_days?: number;
+    bucket_days?: number;
+    crossing?: number;
+    already_cold?: number;
+    stays_hot?: number;
+    beyond_horizon?: number;
+    buckets?: { start_day: number; end_day: number; crossing: number; to_archive: number; to_purge: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -190,6 +204,9 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [horizonDays, setHorizonDays] = useState('');
   const [forecast, setForecast] = useState<RetentionForecast | null>(null);
   const [forecastBusy, setForecastBusy] = useState(false);
+  const [bucketDays, setBucketDays] = useState('');
+  const [timeline, setTimeline] = useState<RetentionTimeline | null>(null);
+  const [timelineBusy, setTimelineBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -206,6 +223,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setPinned(null);
         setPreview(null);
         setForecast(null);
+        setTimeline(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -261,6 +279,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setPinned(null);
         setPreview(null);
         setForecast(null);
+        setTimeline(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -317,6 +336,28 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.forecast?.summary ?? 'Retention forecast judged. Nothing deleted.');
   }
 
+  async function timelineRetention() {
+    if (!session || timelineBusy) return;
+    const horizon = horizonDays.trim() === '' ? null : Number(horizonDays);
+    const bucket = bucketDays.trim() === '' ? null : Number(bucketDays);
+    if ((horizon != null && !Number.isInteger(horizon)) || (bucket != null && !Number.isInteger(bucket))) {
+      setStatus('Retention timeline needs whole days, or blank for 30-day horizon in 7-day buckets.');
+      return;
+    }
+    setTimelineBusy(true);
+    const result = await postOwnerJson<RetentionTimeline>('/api/owner/retention/timeline', session, {
+      horizon_days: horizon,
+      bucket_days: bucket,
+    });
+    setTimelineBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setTimeline(result.data);
+    setStatus(result.data.timeline?.summary ?? 'Retention timeline judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -325,6 +366,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setPinned(null);
     setPreview(null);
     setForecast(null);
+        setTimeline(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -594,6 +636,32 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                 {forecast.forecast.crossing_to_archive_ids?.length ? ` To archive: ${forecast.forecast.crossing_to_archive_ids.slice(0, 10).map((id) => `#${id}`).join(', ')}.` : ''}
                 {forecast.forecast.crossing_to_purge_ids?.length ? ` To purge-candidate: ${forecast.forecast.crossing_to_purge_ids.slice(0, 10).map((id) => `#${id}`).join(', ')}.` : ''}
               </p>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void timelineRetention(); }}
+            >
+              <label className="sr-only" htmlFor="mega-bucket-days">Timeline bucket days</label>
+              <input id="mega-bucket-days" inputMode="numeric" value={bucketDays} onChange={(e) => setBucketDays(e.target.value)} placeholder="Bucket days" className="w-32 rounded-xl border border-[#232b4a] bg-[#0b0e1a] px-4 py-2 text-sm text-[#eef1ff]" />
+              <button type="submit" disabled={timelineBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {timelineBusy ? 'Judging…' : 'Timeline buckets'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Uses the horizon above; blank bucket means 7 days. Timeline only — deletes nothing.</span>
+            </form>
+            {timeline?.timeline ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>
+                  {timeline.timeline.summary ?? 'Timeline judged.'}
+                  {timeline.normalised ? ' Horizon/bucket normalised to a sane window.' : ''}
+                </p>
+                {timeline.timeline.buckets?.some((b) => b.crossing > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {timeline.timeline.buckets.filter((b) => b.crossing > 0).map((b) => (
+                      <li key={b.start_day}>Days {b.start_day}–{b.end_day}: {b.crossing} cross ({b.to_archive} to archive, {b.to_purge} to purge-candidate)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
             ) : null}
             {retention.plan.reasons?.length ? (
               <ul className="mt-3 space-y-1 text-sm text-[#9aa5c7]">

@@ -658,6 +658,286 @@ pub fn forecast(
     result
 }
 
+/// Default timeline bucket: one week, the owner's review
+/// cadence for when crossings land.
+pub const DEFAULT_BUCKET_DAYS: i64 = 7;
+/// Widest timeline bucket: a month. Wider buckets hide the
+/// very bunching the timeline exists to show.
+pub const MAX_BUCKET_DAYS: i64 = 30;
+
+/// Judge a proposed timeline bucket width from owner input.
+/// Missing means weekly; out-of-range values are clamped to
+/// 1..=30 days and the second return says whether clamping
+/// changed anything, so the dashboard shows the judged
+/// width, never the raw typo. Zero or negative widths would
+/// divide by nothing, so they clamp up to a single day.
+pub fn timeline_bucket_days(bucket_days: Option<i64>) -> (i64, bool) {
+    let raw = bucket_days.unwrap_or(DEFAULT_BUCKET_DAYS);
+    let judged = raw.clamp(1, MAX_BUCKET_DAYS);
+    (judged, judged != raw)
+}
+
+/// One slice of the retention timeline: crossings landing in
+/// `[start_day, end_day)` days from now, split by where they
+/// land. Counts only — ids stay with forecast/plan, the
+/// timeline answers "when", not "which".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineBucket {
+    pub start_day: i64,
+    pub end_day: i64,
+    pub to_archive: usize,
+    pub to_purge: usize,
+}
+
+impl TimelineBucket {
+    pub fn crossing(&self) -> usize {
+        self.to_archive + self.to_purge
+    }
+}
+
+/// When crossings land within a horizon, bucketed by judged
+/// width. Safety keeps (owner, pinned, replied, unknown
+/// age) are never bucketed, because they never cross;
+/// crossings past the horizon are counted separately so a
+/// quiet timeline never reads as "nothing ever crosses".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Timeline {
+    pub horizon_days: i64,
+    pub bucket_days: i64,
+    pub buckets: Vec<TimelineBucket>,
+    /// Already archive or purge-candidate now.
+    pub already_cold: usize,
+    /// Kept now and not crossing within the horizon.
+    pub stays_hot: usize,
+    /// Crossing, but only after the horizon ends.
+    pub beyond_horizon: usize,
+}
+
+impl Timeline {
+    pub fn crossing(&self) -> usize {
+        self.buckets.iter().map(TimelineBucket::crossing).sum()
+    }
+
+    /// The bucket carrying the heaviest crossing load, if
+    /// any bucket carries load at all. Ties keep the
+    /// earliest bucket: the soonest bunching is the one the
+    /// owner must plan for first.
+    pub fn busiest_bucket(&self) -> Option<&TimelineBucket> {
+        self.buckets
+            .iter()
+            .filter(|bucket| bucket.crossing() > 0)
+            .fold(None, |best: Option<&TimelineBucket>, bucket| match best {
+                Some(current) if current.crossing() >= bucket.crossing() => Some(current),
+                _ => Some(bucket),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.crossing() == 0 {
+            return format!(
+                "retention timeline: nothing crosses in the next {} days ({} already cold, {} stay hot, {} cross later)",
+                self.horizon_days, self.already_cold, self.stays_hot, self.beyond_horizon
+            );
+        }
+        let busiest = self
+            .busiest_bucket()
+            .map(|bucket| {
+                format!(
+                    "; busiest days {}-{} with {} crossings",
+                    bucket.start_day,
+                    bucket.end_day,
+                    bucket.crossing()
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "retention timeline: {} messages cross in the next {} days in {}-day buckets{} ({} already cold, {} stay hot, {} cross later)",
+            self.crossing(),
+            self.horizon_days,
+            self.bucket_days,
+            busiest,
+            self.already_cold,
+            self.stays_hot,
+            self.beyond_horizon
+        )
+    }
+}
+
+/// Bucket every future crossing within the horizon by when
+/// it lands. Pure: same rows, policy, now, horizon and
+/// width always give the same timeline, and nothing is
+/// deleted or moved. A crossing exactly on a bucket edge
+/// belongs to the bucket starting that day, except at the
+/// horizon edge itself, which clamps into the last bucket
+/// so an in-horizon crossing is never dropped.
+pub fn timeline(
+    messages: &[MessageFacts],
+    policy: Policy,
+    now_secs: i64,
+    horizon_days: i64,
+    bucket_days: i64,
+) -> Timeline {
+    let horizon_days = horizon_days.clamp(0, MAX_FORECAST_DAYS);
+    let bucket_days = bucket_days.clamp(1, MAX_BUCKET_DAYS);
+    let bucket_count = if horizon_days == 0 {
+        0
+    } else {
+        (horizon_days + bucket_days - 1) / bucket_days
+    };
+    let mut buckets: Vec<TimelineBucket> = (0..bucket_count)
+        .map(|index| TimelineBucket {
+            start_day: index * bucket_days,
+            end_day: ((index + 1) * bucket_days).min(horizon_days),
+            to_archive: 0,
+            to_purge: 0,
+        })
+        .collect();
+    let horizon_end = now_secs.saturating_add(horizon_days.saturating_mul(SECS_PER_DAY));
+    let mut result = Timeline {
+        horizon_days,
+        bucket_days,
+        buckets: Vec::new(),
+        already_cold: 0,
+        stays_hot: 0,
+        beyond_horizon: 0,
+    };
+    for facts in messages {
+        let now_fate = judge(facts, policy, now_secs).0;
+        if now_fate != Fate::Keep {
+            result.already_cold += 1;
+        }
+        match next_crossing_secs(facts, policy, now_secs) {
+            Some(crossing) if crossing <= horizon_end && !buckets.is_empty() => {
+                let offset_days = (crossing - now_secs) / SECS_PER_DAY;
+                let index = ((offset_days / bucket_days) as usize).min(buckets.len() - 1);
+                match now_fate {
+                    Fate::Keep => buckets[index].to_archive += 1,
+                    Fate::Archive => buckets[index].to_purge += 1,
+                    Fate::PurgeCandidate => {}
+                }
+            }
+            Some(_) => {
+                result.beyond_horizon += 1;
+                if now_fate == Fate::Keep {
+                    result.stays_hot += 1;
+                }
+            }
+            None => {
+                if now_fate == Fate::Keep {
+                    result.stays_hot += 1;
+                }
+            }
+        }
+    }
+    result.buckets = buckets;
+    result
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn facts(id: i64, age_days: i64) -> MessageFacts {
+        MessageFacts {
+            id,
+            author: Author::Agent,
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: Some(NOW - age_days * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn bucket_width_defaults_and_clamps() {
+        assert_eq!(timeline_bucket_days(None), (DEFAULT_BUCKET_DAYS, false));
+        assert_eq!(timeline_bucket_days(Some(1)), (1, false));
+        assert_eq!(timeline_bucket_days(Some(0)), (1, true));
+        assert_eq!(timeline_bucket_days(Some(-9)), (1, true));
+        assert_eq!(
+            timeline_bucket_days(Some(9_999)),
+            (MAX_BUCKET_DAYS, true)
+        );
+    }
+
+    #[test]
+    fn timeline_buckets_crossings_by_when_they_land() {
+        // Live policy hot 14d / archive 180d, weekly buckets
+        // over 21 days: age 13 crosses day 1 (bucket 0-7),
+        // age 7 crosses day 7 exactly on the edge (bucket
+        // 7-14), age 175 crosses to purge day 5 (bucket 0-7),
+        // age 1 crosses day 13 (bucket 7-14), age 200 is
+        // already cold, age 0 crosses day 14 (bucket 14-21).
+        let rows = [
+            facts(1, 13),
+            facts(2, 7),
+            facts(3, 175),
+            facts(4, 1),
+            facts(5, 200),
+            facts(6, 0),
+        ];
+        let judged = timeline(&rows, Policy::default(), NOW, 21, 7);
+        assert_eq!(judged.buckets.len(), 3);
+        assert_eq!(judged.buckets[0].to_archive, 1);
+        assert_eq!(judged.buckets[0].to_purge, 1);
+        assert_eq!(judged.buckets[1].to_archive, 2);
+        assert_eq!(judged.buckets[2].to_archive, 1);
+        assert_eq!(judged.crossing(), 5);
+        assert_eq!(judged.already_cold, 2);
+        assert_eq!(judged.busiest_bucket().map(|b| b.start_day), Some(0));
+        assert!(judged.summary_line().contains("busiest days 0-7"));
+    }
+
+    #[test]
+    fn timeline_horizon_edge_clamps_into_last_bucket() {
+        // Horizon shorter than one bucket: a crossing exactly
+        // at the horizon edge is in-horizon and must land in
+        // the single bucket, never vanish.
+        let rows = [facts(1, 7)];
+        let judged = timeline(&rows, Policy::default(), NOW, 7, 30);
+        assert_eq!(judged.buckets.len(), 1);
+        assert_eq!(judged.buckets[0].end_day, 7);
+        assert_eq!(judged.crossing(), 1);
+        // Zero horizon: no buckets, the crossing is later.
+        let none = timeline(&rows, Policy::default(), NOW, 0, 7);
+        assert!(none.buckets.is_empty());
+        assert_eq!(none.crossing(), 0);
+        assert_eq!(none.beyond_horizon, 1);
+        assert_eq!(none.stays_hot, 1);
+    }
+
+    #[test]
+    fn timeline_safety_keeps_are_never_bucketed() {
+        let mut owner = facts(1, 10_000);
+        owner.author = Author::Owner;
+        let mut pinned = facts(2, 10_000);
+        pinned.pinned = true;
+        let mut replied = facts(3, 10_000);
+        replied.reply_count = 1;
+        let mut unknown = facts(4, 10_000);
+        unknown.posted_at_secs = None;
+        let rows = [owner, pinned, replied, unknown];
+        let judged = timeline(&rows, Policy::default(), NOW, MAX_FORECAST_DAYS, 7);
+        assert_eq!(judged.crossing(), 0);
+        assert_eq!(judged.stays_hot, 4);
+        assert_eq!(judged.beyond_horizon, 0);
+        assert!(judged.busiest_bucket().is_none());
+        assert!(judged.summary_line().contains("nothing crosses"));
+    }
+
+    #[test]
+    fn timeline_empty_store_is_zeroes() {
+        let judged = timeline(&[], Policy::default(), NOW, 30, 7);
+        assert_eq!(judged.crossing(), 0);
+        assert_eq!(judged.already_cold, 0);
+        assert_eq!(judged.stays_hot, 0);
+        assert_eq!(judged.buckets.len(), 5);
+        assert_eq!(judged.buckets[4].start_day, 28);
+        assert_eq!(judged.buckets[4].end_day, 30);
+    }
+}
+
 #[cfg(test)]
 mod forecast_tests {
     use super::*;

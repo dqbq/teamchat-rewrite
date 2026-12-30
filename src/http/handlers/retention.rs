@@ -86,7 +86,6 @@ fn plan_json(planned: &Plan) -> Value {
     })
 }
 
-
 fn owner_proved(request: &Request, now: i64) -> bool {
     let configured = std::env::var("TEAMCHAT_OWNER_TOKEN").ok();
     let presented_token = request
@@ -281,6 +280,91 @@ pub async fn forecast(request: Request) -> laravel::Result<(StatusCode, Json<Val
                 "already_cold": judged.already_cold,
                 "stays_hot": judged.stays_hot,
                 "next_crossing_secs": judged.next_crossing_secs,
+                "summary": judged.summary_line(),
+            },
+            "rooms": rooms,
+        })),
+    ))
+}
+
+#[laravel::input]
+pub struct RetentionTimeline {
+    #[serde(default)]
+    horizon_days: Option<i64>,
+    #[serde(default)]
+    bucket_days: Option<i64>,
+}
+
+/// Judge when crossings land within the proposed horizon,
+/// bucketed by the proposed width, under the live policy.
+/// Owner proof first, exactly as `index`; a refused request
+/// reads nothing. Buckets carry counts only — ids stay with
+/// forecast/plan — horizon and width are clamped toward
+/// sane windows, per-room crossing totals ride along, and
+/// nothing is deleted or moved.
+pub async fn timeline(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let input: RetentionTimeline = request.parse()?;
+    let (horizon_days, horizon_normalised) = retention::forecast_horizon(input.horizon_days);
+    let (bucket_days, bucket_normalised) = retention::timeline_bucket_days(input.bucket_days);
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let facts = retention::facts_from_live(&rows);
+    let judged = retention::timeline(&facts, policy, now, horizon_days, bucket_days);
+    let buckets: Vec<Value> = judged
+        .buckets
+        .iter()
+        .map(|bucket| {
+            json!({
+                "start_day": bucket.start_day,
+                "end_day": bucket.end_day,
+                "crossing": bucket.crossing(),
+                "to_archive": bucket.to_archive,
+                "to_purge": bucket.to_purge,
+            })
+        })
+        .collect();
+    let rooms: Vec<Value> = retention::live_rooms(&rows)
+        .iter()
+        .map(|room| {
+            let room_rows: Vec<LiveRow> =
+                rows.iter().filter(|r| &r.room == room).cloned().collect();
+            let room_facts = retention::facts_from_live(&room_rows);
+            let room_timeline =
+                retention::timeline(&room_facts, policy, now, horizon_days, bucket_days);
+            json!({
+                "room": room,
+                "crossing": room_timeline.crossing(),
+                "already_cold": room_timeline.already_cold,
+                "stays_hot": room_timeline.stays_hot,
+                "beyond_horizon": room_timeline.beyond_horizon,
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "normalised": horizon_normalised || bucket_normalised,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "timeline": {
+                "horizon_days": judged.horizon_days,
+                "bucket_days": judged.bucket_days,
+                "crossing": judged.crossing(),
+                "already_cold": judged.already_cold,
+                "stays_hot": judged.stays_hot,
+                "beyond_horizon": judged.beyond_horizon,
+                "buckets": buckets,
                 "summary": judged.summary_line(),
             },
             "rooms": rooms,

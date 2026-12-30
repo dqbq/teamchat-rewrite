@@ -53,3 +53,13 @@ async fn retention_forecast_is_refused_without_owner_proof(app: Application) {
         .assert_forbidden()
         .assert_json(json!({ "error": "owner proof required" }));
 }
+
+#[laravel::test]
+async fn retention_timeline_is_refused_without_owner_proof(app: Application) {
+    // When crossings land is owner planning data: without
+    // proof the timeline reads no rows and returns no buckets.
+    app.post("/api/owner/retention/timeline")
+        .await
+        .assert_forbidden()
+        .assert_json(json!({ "error": "owner proof required" }));
+}
