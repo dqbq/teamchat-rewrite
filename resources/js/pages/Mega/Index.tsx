@@ -234,6 +234,17 @@ type RetentionQuarters = {
   };
 };
 
+type RetentionYears = {
+  years?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_year?: string | null;
+    rows?: { year: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -319,6 +330,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [monthsBusy, setMonthsBusy] = useState(false);
   const [quarters, setQuarters] = useState<RetentionQuarters | null>(null);
   const [quartersBusy, setQuartersBusy] = useState(false);
+  const [years, setYears] = useState<RetentionYears | null>(null);
+  const [yearsBusy, setYearsBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -345,6 +358,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setWeekdays(null);
         setMonths(null);
         setQuarters(null);
+        setYears(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -600,6 +614,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.quarters?.summary ?? 'Retention quarters judged. Nothing deleted.');
   }
 
+  async function yearsRetention() {
+    if (!session || yearsBusy) return;
+    setYearsBusy(true);
+    const result = await postOwnerJson<RetentionYears>('/api/owner/retention/years', session, {});
+    setYearsBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setYears(result.data);
+    setStatus(result.data.years?.summary ?? 'Retention years judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -618,6 +645,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setWeekdays(null);
         setMonths(null);
         setQuarters(null);
+        setYears(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1098,6 +1126,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {quarters.quarters.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.quarter}>{r.quarter} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void yearsRetention(); }}
+            >
+              <button type="submit" disabled={yearsBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {yearsBusy ? 'Judging…' : 'By year'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC calendar years create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {years?.years ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{years.years.summary ?? 'Years judged.'}</p>
+                {years.years.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {years.years.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.year}>{r.year} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
