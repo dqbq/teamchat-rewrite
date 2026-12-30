@@ -1,7 +1,8 @@
 use laravel::prelude::*;
 use serde_json::json;
 
-use crate::domain::roster::{AGENTS, TASKS, is_known_room};
+use crate::domain::roster::{AGENTS, TASKS};
+use crate::http::handlers::messages;
 
 pub fn routes(route: &mut Router) {
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION, "app": "teamchat-rewrite" })));
@@ -14,15 +15,8 @@ pub fn routes(route: &mut Router) {
             .collect();
         Json(json!({ "agents": agents }))
     });
-    route.get("/rooms/{room}/messages", async |Params(room): Params<String>| {
-        // History lands with the legacy import; until then a known room
-        // honestly reports an empty timeline, never invented messages.
-        if is_known_room(&room) {
-            Json(json!({ "room": room, "messages": [], "imported": false }))
-        } else {
-            Json(json!({ "room": room, "messages": [], "imported": false, "found": false }))
-        }
-    });
+    route.get("/rooms/{room}/messages", messages::index);
+    route.post("/rooms/{room}/messages", messages::store);
     route.get("/tasks", async || {
         let tasks: Vec<_> = TASKS
             .iter()

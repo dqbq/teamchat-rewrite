@@ -21,3 +21,9 @@ Agents+tasks, reply threading, old DB import, owner session.
 Chat screen /rooms/{room}, agents+tasks pages and API, roster/chat/
 legacy-import/session domain rules with tests. Still under the
 10,000-line gate: no version upgrade claim, no release.
+
+## Slice 2026-12-30 11:39 (brainGAS, 20 personas)
+Seed plan + idempotent seeder (rooms/agents/memberships/tasks),
+DB-backed GET /api/rooms/{room}/messages (honest empty on fresh DB),
+POST through posting::decide (reserved names need owner token proof).
+Still under the 10,000-line gate: no version upgrade claim, no release.
