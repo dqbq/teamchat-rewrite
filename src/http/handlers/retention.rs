@@ -1,30 +1,86 @@
 //! Retention plan API: what would leave the hot rooms, and
 //! why — owner-only, read-only, deletes nothing.
 //!
-//! The plan is judged from seeded room facts until the live
-//! message store lands; the response says so plainly
-//! (`source: seeded_roster`) instead of dressing seed data up
-//! as live counts. Owner proof is the same gate as mega:
-//! token or active owner session, checked before any plan is
-//! computed.
+//! The plan is judged from live message-store rows: author
+//! name (owner rows keep forever), reply count (thread roots
+//! keep), and stored timestamp (age windows). Body text is
+//! never read. The store has no pin column yet, so the
+//! response says `pinned_known: false` instead of pretending
+//! pins were checked. Owner proof is the same gate as mega:
+//! token or active owner session, checked before any row is
+//! read.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
-use crate::domain::digest;
 use crate::domain::owner::token_proves_owner;
-use crate::domain::retention::{self, MessageFacts, Policy};
+use crate::domain::retention::{self, LiveRow, Plan, Policy};
 use crate::domain::session_token;
+use crate::models::{Agent, Message, Room};
 
-/// Seeded facts standing in for the live store: one synthetic
-/// row per room summarising its roster age profile is *not*
-/// invented here — instead each room contributes its digest
-/// counts as context and the plan rows stay empty until real
-/// message facts exist. An empty plan is honest no-data.
-fn seeded_facts() -> Vec<MessageFacts> {
-    Vec::new()
+/// Cap on purge-candidate ids returned: the owner confirms
+/// from counts first; a thousand ids help nobody.
+const PURGE_ID_CAP: usize = 100;
+
+/// Load live rows reduced to retention facts. Reply counts
+/// are tallied from `reply_to_id` across the whole store, so
+/// a root answered from any room still counts as replied.
+async fn live_rows() -> laravel::Result<Vec<LiveRow>> {
+    let messages = Message::query()
+        .order_by(Message::id)
+        .limit(10_000)
+        .get()
+        .await?;
+    let agents = Agent::query().get().await?;
+    let agent_names: HashMap<u64, String> =
+        agents.into_iter().map(|a| (a.id, a.name)).collect();
+    let rooms = Room::query().get().await?;
+    let room_names: HashMap<u64, String> =
+        rooms.into_iter().map(|r| (r.id, r.name)).collect();
+    let mut reply_counts: HashMap<u64, u32> = HashMap::new();
+    for message in &messages {
+        if let Some(target) = message.reply_to_id {
+            *reply_counts.entry(target).or_insert(0) += 1;
+        }
+    }
+    Ok(messages
+        .iter()
+        .map(|m| LiveRow {
+            id: m.id as i64,
+            room: room_names
+                .get(&m.room_id)
+                .cloned()
+                .unwrap_or_else(|| format!("room-{}", m.room_id)),
+            agent_name: agent_names
+                .get(&m.agent_id)
+                .cloned()
+                .unwrap_or_default(),
+            reply_count: reply_counts.get(&m.id).copied().unwrap_or(0),
+            posted_at_secs: retention::parse_posted_at(&format!("{:?}", m.created_at)),
+        })
+        .collect())
+}
+
+fn plan_json(planned: &Plan) -> Value {
+    let reasons: Vec<Value> = retention::reason_tallies(planned)
+        .iter()
+        .map(|(reason, count)| json!({ "reason": reason.label(), "count": count }))
+        .collect();
+    let purge_ids = planned.purge_candidate_ids();
+    json!({
+        "total": planned.total(),
+        "keep": planned.keep,
+        "archive": planned.archive,
+        "purge_candidates": planned.purge_candidates,
+        "cold_percent": planned.cold_percent(),
+        "summary": retention::summary_line(planned),
+        "reasons": reasons,
+        "purge_candidate_ids": purge_ids.iter().take(PURGE_ID_CAP).collect::<Vec<_>>(),
+        "purge_candidate_ids_truncated": purge_ids.len() > PURGE_ID_CAP,
+    })
 }
 
 pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
@@ -53,38 +109,38 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
     }
 
     let policy = Policy::default();
-    let planned = retention::plan(&seeded_facts(), policy, now);
-    let rooms: Vec<Value> = digest::all_digests()
+    let rows = live_rows().await?;
+    let planned = retention::plan(&retention::facts_from_live(&rows), policy, now);
+    let rooms: Vec<Value> = retention::live_rooms(&rows)
         .iter()
-        .map(|d| {
+        .map(|room| {
+            let room_plan = retention::plan_room(&rows, room, policy, now);
             json!({
-                "room": d.room,
-                "agents_count": d.agents_count(),
-                "tasks_total": d.tasks_total(),
+                "room": room,
+                "total": room_plan.total(),
+                "keep": room_plan.keep,
+                "archive": room_plan.archive,
+                "purge_candidates": room_plan.purge_candidates,
+                "cold_percent": room_plan.cold_percent(),
+                "summary": retention::summary_line(&room_plan),
             })
         })
         .collect();
     Ok((
         StatusCode::OK,
         Json(json!({
-            "source": "seeded_roster",
-            "live_message_facts": false,
+            "source": "live_message_store",
+            "live_message_facts": true,
+            "pinned_known": false,
             "policy": {
                 "hot_days": policy.hot_days,
                 "archive_days": policy.archive_days,
                 "owner_messages": "keep_forever",
-                "pinned_messages": "keep",
+                "pinned_messages": "keep_when_pin_column_lands",
                 "replied_messages": "keep",
                 "unknown_age": "keep",
             },
-            "plan": {
-                "total": planned.total(),
-                "keep": planned.keep,
-                "archive": planned.archive,
-                "purge_candidates": planned.purge_candidates,
-                "cold_percent": planned.cold_percent(),
-                "summary": retention::summary_line(&planned),
-            },
+            "plan": plan_json(&planned),
             "rooms": rooms,
         })),
     ))

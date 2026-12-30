@@ -355,3 +355,214 @@ mod tests {
         assert!(line.contains("100.0%"), "{line}");
     }
 }
+
+/// One live row from the message store, reduced to the facts
+/// retention may judge. The handler builds these from real
+/// rows; body text never enters, so planning cannot leak it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRow {
+    pub id: i64,
+    pub room: String,
+    pub agent_name: String,
+    pub reply_count: u32,
+    pub posted_at_secs: Option<i64>,
+}
+
+/// Owner names are the reserved identities the posting gate
+/// protects (`you` / `owner`); everything else is an agent.
+/// Case-insensitive because the gate trims and lowercases
+/// claims before comparing.
+pub fn author_for(agent_name: &str) -> Author {
+    match agent_name.trim().to_ascii_lowercase().as_str() {
+        "you" | "owner" => Author::Owner,
+        _ => Author::Agent,
+    }
+}
+
+/// Convert live rows to judgeable facts. Pinned is `false`
+/// for every row until the store grows a pin column — the
+/// handler reports that gap (`pinned_known: false`) rather
+/// than pretending pins were checked.
+pub fn facts_from_live(rows: &[LiveRow]) -> Vec<MessageFacts> {
+    rows.iter()
+        .map(|row| MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: false,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        })
+        .collect()
+}
+
+/// Plan one room's live rows, preserving row order.
+pub fn plan_room(rows: &[LiveRow], room: &str, policy: Policy, now_secs: i64) -> Plan {
+    let room_rows: Vec<LiveRow> = rows
+        .iter()
+        .filter(|row| row.room == room)
+        .cloned()
+        .collect();
+    plan(&facts_from_live(&room_rows), policy, now_secs)
+}
+
+/// Every distinct room in live rows, first-seen order, so the
+/// dashboard lists rooms the way the store produced them.
+pub fn live_rooms(rows: &[LiveRow]) -> Vec<String> {
+    let mut rooms: Vec<String> = Vec::new();
+    for row in rows {
+        if !rooms.contains(&row.room) {
+            rooms.push(row.room.clone());
+        }
+    }
+    rooms
+}
+
+/// Count planned rows per reason, in safety-priority order.
+/// The owner reads this before confirming anything: it shows
+/// how many keeps are owner orders versus mere youth.
+pub fn reason_tallies(planned: &Plan) -> Vec<(Reason, usize)> {
+    const ORDER: [Reason; 7] = [
+        Reason::OwnerAuthored,
+        Reason::Pinned,
+        Reason::HasReplies,
+        Reason::AgeUnknown,
+        Reason::WithinHotWindow,
+        Reason::PastHotWindow,
+        Reason::PastArchiveWindow,
+    ];
+    ORDER
+        .iter()
+        .map(|reason| {
+            (
+                *reason,
+                planned.rows.iter().filter(|r| r.reason == *reason).count(),
+            )
+        })
+        .collect()
+}
+
+/// Days from civil date (Howard Hinnant's algorithm), so a
+/// stored `YYYY-MM-DD` can become unix seconds without a
+/// date crate. Exact for the proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn digits(text: &str, start: usize, len: usize) -> Option<i64> {
+    text.get(start..start + len)?.parse().ok()
+}
+
+/// Parse a stored timestamp's text form into unix seconds.
+/// Accepts a bare integer, `YYYY-MM-DD HH:MM:SS`, and the
+/// same with a `T` separator (trailing zone/fraction text is
+/// ignored — stored rows are UTC by convention here).
+/// Anything else is `None`: unknown age keeps the message,
+/// which is the safe direction for every parse failure.
+pub fn parse_posted_at(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if let Ok(secs) = text.parse::<i64>() {
+        return Some(secs);
+    }
+    // Find the date inside wrappers like `Timestamp(...)`.
+    let bytes = text.as_bytes();
+    let mut start = None;
+    for i in 0..bytes.len().saturating_sub(9) {
+        if bytes[i].is_ascii_digit()
+            && bytes.get(i + 4) == Some(&b'-')
+            && bytes.get(i + 7) == Some(&b'-')
+        {
+            start = Some(i);
+            break;
+        }
+    }
+    let start = start?;
+    let year = digits(text, start, 4)?;
+    let month = digits(text, start + 5, 2)?;
+    let day = digits(text, start + 8, 2)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut secs = days_from_civil(year, month, day) * SECS_PER_DAY;
+    // Optional time after a space or `T`.
+    let rest = text.get(start + 10..).unwrap_or("");
+    let rest = rest.strip_prefix([' ', 'T']).unwrap_or(rest);
+    if rest.len() >= 8 && rest.as_bytes().get(2) == Some(&b':') {
+        let hour = digits(rest, 0, 2)?;
+        let minute = digits(rest, 3, 2)?;
+        let second = digits(rest, 6, 2)?;
+        if hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+        secs += hour * 3600 + minute * 60 + second;
+    }
+    Some(secs)
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    fn row(id: i64, room: &str, agent: &str, replies: u32, age_days: i64) -> LiveRow {
+        LiveRow {
+            id,
+            room: room.to_string(),
+            agent_name: agent.to_string(),
+            reply_count: replies,
+            posted_at_secs: Some(1_800_000_000 - age_days * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn owner_names_resolve_case_insensitively() {
+        assert_eq!(author_for("you"), Author::Owner);
+        assert_eq!(author_for(" Owner "), Author::Owner);
+        assert_eq!(author_for("theorem-81"), Author::Agent);
+        assert_eq!(author_for(""), Author::Agent);
+    }
+
+    #[test]
+    fn live_rows_plan_per_room_with_replies_kept() {
+        let rows = vec![
+            row(1, "agi-lab", "you", 0, 900),
+            row(2, "agi-lab", "theorem-81", 3, 900),
+            row(3, "agi-lab", "theorem-82", 0, 900),
+            row(4, "upgrade-lab", "ui-42", 0, 1),
+        ];
+        assert_eq!(live_rooms(&rows), vec!["agi-lab", "upgrade-lab"]);
+        let agi = plan_room(&rows, "agi-lab", Policy::default(), 1_800_000_000);
+        assert_eq!(agi.total(), 3);
+        assert_eq!(agi.keep, 2);
+        assert_eq!(agi.purge_candidates, 1);
+        let tallies = reason_tallies(&agi);
+        assert_eq!(tallies[0], (Reason::OwnerAuthored, 1));
+        assert_eq!(tallies[2], (Reason::HasReplies, 1));
+        assert_eq!(tallies[6], (Reason::PastArchiveWindow, 1));
+        assert_eq!(tallies.iter().map(|(_, n)| n).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn parse_posted_at_accepts_stored_forms() {
+        assert_eq!(parse_posted_at("1800000000"), Some(1_800_000_000));
+        // 2026-12-30 00:00:00 UTC.
+        assert_eq!(parse_posted_at("2026-12-30 00:00:00"), Some(1_798_588_800));
+        assert_eq!(
+            parse_posted_at("2026-12-30T12:00:00Z"),
+            Some(1_798_588_800 + 43_200)
+        );
+        assert_eq!(parse_posted_at("2026-12-30"), Some(1_798_588_800));
+    }
+
+    #[test]
+    fn parse_posted_at_refuses_garbage() {
+        assert_eq!(parse_posted_at(""), None);
+        assert_eq!(parse_posted_at("not a date"), None);
+        assert_eq!(parse_posted_at("2026-13-40 00:00:00"), None);
+        assert_eq!(parse_posted_at("2026-12-30 99:00:00"), None);
+    }
+}

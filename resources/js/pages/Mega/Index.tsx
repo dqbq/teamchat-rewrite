@@ -66,6 +66,23 @@ type Mega = {
   digest?: string;
 };
 
+type Retention = {
+  source?: string;
+  live_message_facts?: boolean;
+  pinned_known?: boolean;
+  policy?: { hot_days?: number; archive_days?: number };
+  plan?: {
+    total?: number; keep?: number; archive?: number;
+    purge_candidates?: number; cold_percent?: number | null;
+    summary?: string;
+    reasons?: { reason: string; count: number }[];
+  };
+  rooms?: {
+    room: string; total?: number; keep?: number; archive?: number;
+    purge_candidates?: number; summary?: string;
+  }[];
+};
+
 function Layer({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
@@ -105,6 +122,7 @@ function uptime(secs: number | null | undefined): string {
 
 export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [mega, setMega] = useState<Mega | null>(initialMega ?? null);
+  const [retention, setRetention] = useState<Retention | null>(null);
   const [session, setSession] = useState<string | null>(null);
   const [token, setToken] = useState('');
   const [status, setStatus] = useState('');
@@ -121,6 +139,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         clearOwnerSession();
         setSession(null);
         setMega(null);
+        setRetention(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -128,6 +147,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
       return;
     }
     setMega(result.data);
+    const plan = await fetchOwnerJson<Retention>('/api/owner/retention', activeSession);
+    setRetention(plan.ok ? plan.data : null);
     setStatus('Mega numbers are live from this machine.');
   }
 
@@ -159,6 +180,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     clearOwnerSession();
     setSession(null);
     setMega(null);
+    setRetention(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -308,6 +330,40 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
               {mega.sparkline?.cpu ? <p className="font-mono text-base tracking-widest">CPU {mega.sparkline.cpu}</p> : null}
               {mega.sparkline?.memory ? <p className="font-mono text-base tracking-widest">MEM {mega.sparkline.memory}</p> : null}
             </div>
+          </section>
+        ) : null}
+
+
+        {retention?.plan ? (
+          <section className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
+            <h2 className="text-sm font-medium tracking-[0.18em] text-[#7c5cff] uppercase">Retention plan</h2>
+            <p className="mt-2 text-sm text-[#9aa5c7]">
+              {retention.live_message_facts ? 'Judged from live message rows' : 'No live message facts yet'}
+              {retention.policy ? ` · hot ${retention.policy.hot_days ?? '—'}d, archive ${retention.policy.archive_days ?? '—'}d` : ''}
+              {retention.pinned_known === false ? ' · pins not stored yet' : ''}. Plan only — nothing is deleted here.
+            </p>
+            <p className="mt-3 text-sm text-[#c6cdea]">{retention.plan.summary ?? 'No retention summary.'}</p>
+            <p className="mt-1 text-sm text-[#9aa5c7]">
+              {retention.plan.total ?? 0} messages · {retention.plan.keep ?? 0} keep · {retention.plan.archive ?? 0} archive · {retention.plan.purge_candidates ?? 0} purge-candidates
+              {retention.plan.cold_percent != null ? ` (${retention.plan.cold_percent.toFixed(1)}% would leave hot rooms)` : ''}
+            </p>
+            {retention.plan.reasons?.length ? (
+              <ul className="mt-3 space-y-1 text-sm text-[#9aa5c7]">
+                {retention.plan.reasons.filter((r) => r.count > 0).map((r) => (
+                  <li key={r.reason}>{r.reason}: {r.count}</li>
+                ))}
+              </ul>
+            ) : null}
+            {retention.rooms?.length ? (
+              <ul className="mt-3 space-y-2">
+                {retention.rooms.map((r) => (
+                  <li key={r.room} className="flex flex-wrap justify-between gap-2 rounded-xl border border-[#232b4a] px-4 py-3 text-sm">
+                    <span>{r.room}</span>
+                    <span className="text-[#9aa5c7]">{r.total ?? 0} total · {r.keep ?? 0} keep · {r.archive ?? 0} archive · {r.purge_candidates ?? 0} purge-candidates</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </section>
         ) : null}
 
