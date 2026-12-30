@@ -1896,6 +1896,186 @@ mod reason_tests {
     }
 }
 
+/// One room's rows split by current fate, with the protected
+/// share named: safety keeps (owner, pinned, thread root,
+/// age unknown) never read as cold pressure, so a room full
+/// of old protected history is not a purge candidate room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomRow {
+    pub room: String,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl RoomRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    /// Cold share in permille (integer, no float): 0..=1000.
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by room under the live policy: which room
+/// carries the cold pressure, and how much of each room is
+/// protected history. Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rooms {
+    pub rows: Vec<RoomRow>,
+}
+
+impl Rooms {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(RoomRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(RoomRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Room with the most cold rows; ties keep the first in
+    /// sorted order (cold desc, then name), so the answer is
+    /// deterministic for the same store.
+    pub fn coldest_room(&self) -> Option<&RoomRow> {
+        self.rows.iter().filter(|r| r.cold() > 0).max_by(|a, b| {
+            a.cold().cmp(&b.cold()).then_with(|| b.room.cmp(&a.room))
+        })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention rooms: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_room()
+            .map(|r| format!("; coldest {} with {} cold", r.room, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention rooms: {} messages in {} rooms, {} protected, {} cold{}",
+            self.total(),
+            self.rows.len(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by room and current fate. Pure:
+/// same rows, policy and now always give the same split,
+/// sorted cold-desc then room name, and nothing is deleted
+/// or moved. Protected counts safety-reason keeps only.
+pub fn rooms(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Rooms {
+    let mut out: Vec<RoomRow> = Vec::new();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = match out.iter().position(|r| r.room == row.room) {
+            Some(i) => i,
+            None => {
+                out.push(RoomRow {
+                    room: row.room.clone(),
+                    keep: 0,
+                    archive: 0,
+                    purge_candidates: 0,
+                    protected: 0,
+                });
+                out.len() - 1
+            }
+        };
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    out.sort_by(|a, b| b.cold().cmp(&a.cold()).then_with(|| a.room.cmp(&b.room)));
+    Rooms { rows: out }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn row(id: i64, room: &str, agent: &str, age_days: i64) -> LiveRow {
+        LiveRow {
+            id,
+            room: room.to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: Some(NOW - age_days * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn rooms_split_by_room_fate_and_protected() {
+        let rows = [
+            row(1, "agi-lab", "you", 900),
+            row(2, "agi-lab", "theorem-107", 300),
+            row(3, "upgrade-lab", "ui-55", 30),
+            row(4, "upgrade-lab", "ui-55", 1),
+            row(5, "rewrite-lab", "brainGAS-qa", 1),
+        ];
+        let judged = rooms(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 5);
+        assert_eq!(judged.protected(), 1);
+        assert_eq!(judged.cold(), 2);
+        // Cold tie (1 each) sorts by room name.
+        assert_eq!(judged.rows[0].room, "agi-lab");
+        assert_eq!(judged.rows[0].protected, 1);
+        assert_eq!(judged.rows[0].purge_candidates, 1);
+        assert_eq!(judged.rows[0].cold_permille(), 500);
+        assert_eq!(judged.rows[1].room, "upgrade-lab");
+        assert_eq!(judged.rows[1].archive, 1);
+        assert_eq!(judged.rows[2].room, "rewrite-lab");
+        assert_eq!(judged.coldest_room().map(|r| r.room.as_str()), Some("agi-lab"));
+        assert!(judged.summary_line().contains("5 messages in 3 rooms"));
+    }
+
+    #[test]
+    fn empty_store_rooms_are_honest_zeroes() {
+        let judged = rooms(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert!(judged.rows.is_empty());
+        assert!(judged.coldest_room().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.

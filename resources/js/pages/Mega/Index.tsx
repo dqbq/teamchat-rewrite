@@ -179,6 +179,17 @@ type RetentionReasons = {
   };
 };
 
+type RetentionRooms = {
+  rooms?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_room?: string | null;
+    rows?: { room: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -254,6 +265,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [threadsBusy, setThreadsBusy] = useState(false);
   const [reasons, setReasons] = useState<RetentionReasons | null>(null);
   const [reasonsBusy, setReasonsBusy] = useState(false);
+  const [rooms, setRooms] = useState<RetentionRooms | null>(null);
+  const [roomsBusy, setRoomsBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -275,6 +288,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setAuthors(null);
         setThreads(null);
         setReasons(null);
+        setRooms(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -463,6 +477,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     }
     setReasons(result.data);
     setStatus(result.data.reasons?.summary ?? 'Retention reasons judged. Nothing deleted.');
+  }
+
+  async function roomsRetention() {
+    if (!session || roomsBusy) return;
+    setRoomsBusy(true);
+    const result = await postOwnerJson<RetentionRooms>('/api/owner/retention/rooms', session, {});
+    setRoomsBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setRooms(result.data);
+    setStatus(result.data.rooms?.summary ?? 'Retention rooms judged. Nothing deleted.');
   }
 
   function lock() {
@@ -853,6 +880,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {reasons.reasons.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.reason}>{r.reason}: {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void roomsRetention(); }}
+            >
+              <button type="submit" disabled={roomsBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {roomsBusy ? 'Judging…' : 'By room'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which room carries cold pressure, protected share per room. Counts only — deletes nothing.</span>
+            </form>
+            {rooms?.rooms ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{rooms.rooms.summary ?? 'Rooms judged.'}</p>
+                {rooms.rooms.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {rooms.rooms.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.room}>{r.room}: {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}

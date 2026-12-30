@@ -636,3 +636,54 @@ pub async fn reasons(request: Request) -> laravel::Result<(StatusCode, Json<Valu
         })),
     ))
 }
+
+/// Judge the store split by room under the live policy:
+/// which room carries cold pressure, protected share per
+/// room. Owner-only, counts only, deletes nothing.
+pub async fn rooms(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::rooms(&rows, policy, now);
+    let room_rows: Vec<Value> = judged
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "room": row.room,
+                "total": row.total(),
+                "keep": row.keep,
+                "archive": row.archive,
+                "purge_candidates": row.purge_candidates,
+                "protected": row.protected,
+                "cold": row.cold(),
+                "cold_permille": row.cold_permille(),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "rooms": {
+                "total": judged.total(),
+                "protected": judged.protected(),
+                "cold": judged.cold(),
+                "coldest_room": judged.coldest_room().map(|r| r.room.clone()),
+                "rows": room_rows,
+                "summary": judged.summary_line(),
+            },
+        })),
+    ))
+}
