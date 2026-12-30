@@ -344,6 +344,17 @@ type RetentionSecondsOfMinute = {
   };
 };
 
+type RetentionWeeksOfMonth = {
+  weeks_of_month?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_week?: string | null;
+    rows?: { week: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -449,6 +460,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [minutesOfHourBusy, setMinutesOfHourBusy] = useState(false);
   const [secondsOfMinute, setSecondsOfMinute] = useState<RetentionSecondsOfMinute | null>(null);
   const [secondsOfMinuteBusy, setSecondsOfMinuteBusy] = useState(false);
+  const [weeksOfMonth, setWeeksOfMonth] = useState<RetentionWeeksOfMonth | null>(null);
+  const [weeksOfMonthBusy, setWeeksOfMonthBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -485,6 +498,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setDaysOfMonth(null);
         setMinutesOfHour(null);
         setSecondsOfMinute(null);
+        setWeeksOfMonth(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -871,6 +885,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   }
 
 
+  async function weeksOfMonthRetention() {
+    if (!session || weeksOfMonthBusy) return;
+    setWeeksOfMonthBusy(true);
+    const result = await postOwnerJson<RetentionWeeksOfMonth>('/api/owner/retention/weeks-of-month', session, {});
+    setWeeksOfMonthBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setWeeksOfMonth(result.data);
+    setStatus(result.data.weeks_of_month?.summary ?? 'Retention weeks-of-month judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -899,6 +926,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setDaysOfMonth(null);
         setMinutesOfHour(null);
         setSecondsOfMinute(null);
+        setWeeksOfMonth(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1589,6 +1617,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {secondsOfMinute.seconds_of_minute.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.second}>{r.second} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void weeksOfMonthRetention(); }}
+            >
+              <button type="submit" disabled={weeksOfMonthBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {weeksOfMonthBusy ? 'Judging…' : 'By week-of-month'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC weeks of month create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {weeksOfMonth?.weeks_of_month ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{weeksOfMonth.weeks_of_month.summary ?? 'Weeks-of-month judged.'}</p>
+                {weeksOfMonth.weeks_of_month.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {weeksOfMonth.weeks_of_month.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.week}>{r.week} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
