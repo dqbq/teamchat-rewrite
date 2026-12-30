@@ -190,6 +190,17 @@ type RetentionRooms = {
   };
 };
 
+type RetentionHours = {
+  hours?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_band?: string | null;
+    rows?: { band: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -267,6 +278,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [reasonsBusy, setReasonsBusy] = useState(false);
   const [rooms, setRooms] = useState<RetentionRooms | null>(null);
   const [roomsBusy, setRoomsBusy] = useState(false);
+  const [hours, setHours] = useState<RetentionHours | null>(null);
+  const [hoursBusy, setHoursBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -289,6 +302,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setThreads(null);
         setReasons(null);
         setRooms(null);
+        setHours(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -492,6 +506,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.rooms?.summary ?? 'Retention rooms judged. Nothing deleted.');
   }
 
+  async function hoursRetention() {
+    if (!session || hoursBusy) return;
+    setHoursBusy(true);
+    const result = await postOwnerJson<RetentionHours>('/api/owner/retention/hours', session, {});
+    setHoursBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setHours(result.data);
+    setStatus(result.data.hours?.summary ?? 'Retention hours judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -505,6 +532,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setAuthors(null);
         setThreads(null);
         setReasons(null);
+        setRooms(null);
+        setHours(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -901,6 +930,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {rooms.rooms.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.room}>{r.room}: {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void hoursRetention(); }}
+            >
+              <button type="submit" disabled={hoursBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {hoursBusy ? 'Judging…' : 'By hour'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">When cold pressure was created, by UTC hour band. Counts only — deletes nothing.</span>
+            </form>
+            {hours?.hours ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{hours.hours.summary ?? 'Hours judged.'}</p>
+                {hours.hours.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {hours.hours.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.band}>{r.band} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}

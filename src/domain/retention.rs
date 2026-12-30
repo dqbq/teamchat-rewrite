@@ -2076,6 +2076,209 @@ mod room_tests {
     }
 }
 
+/// UTC hour bands for the posted-at split. Fixed six-hour
+/// bands, named for the owner's day; stored rows are UTC by
+/// convention here, so the band is named UTC wherever shown.
+pub const HOUR_BANDS: [&str; 5] = ["night", "morning", "afternoon", "evening", "unknown"];
+
+/// Band index for a posted-at timestamp: 00-05 night,
+/// 06-11 morning, 12-17 afternoon, 18-23 evening (UTC).
+/// Unknown age lands in its own band and stays protected —
+/// missing data must never read as a cold hour.
+pub fn hour_band(posted_at_secs: Option<i64>) -> usize {
+    match posted_at_secs {
+        None => 4,
+        Some(secs) => {
+            let hour = secs.rem_euclid(SECS_PER_DAY) / 3_600;
+            (hour / 6) as usize
+        }
+    }
+}
+
+/// One UTC hour band's rows split by current fate, with the
+/// protected share named, mirroring the room split: safety
+/// keeps never read as cold pressure for that band.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HourRow {
+    pub band: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl HourRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    /// Cold share in permille (integer, no float): 0..=1000.
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC hour band under the live policy:
+/// when cold pressure was created, and how much of each
+/// band is protected history. Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hours {
+    pub rows: Vec<HourRow>,
+}
+
+impl Hours {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(HourRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(HourRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Band with the most cold rows; ties keep the earliest
+    /// band in fixed order, so the answer is deterministic.
+    pub fn coldest_band(&self) -> Option<&HourRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&HourRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention hours: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_band()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.band, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention hours: {} messages by UTC hour band, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC hour band and current fate.
+/// Pure: same rows, policy and now always give the same
+/// split, in fixed band order, and nothing is deleted or
+/// moved. Protected counts safety-reason keeps only.
+pub fn hours(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Hours {
+    let mut out: Vec<HourRow> = HOUR_BANDS
+        .iter()
+        .map(|band| HourRow {
+            band,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = hour_band(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    Hours { rows: out }
+}
+
+#[cfg(test)]
+mod hour_tests {
+    use super::*;
+
+    // 2026-12-30 00:00:00 UTC; ages below keep the hour exact.
+    const MIDNIGHT: i64 = 1_798_588_800;
+    const NOW: i64 = MIDNIGHT + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn hour_bands_split_by_utc_hour_and_fate() {
+        assert_eq!(hour_band(Some(MIDNIGHT)), 0);
+        assert_eq!(hour_band(Some(MIDNIGHT + 6 * 3_600)), 1);
+        assert_eq!(hour_band(Some(MIDNIGHT + 12 * 3_600)), 2);
+        assert_eq!(hour_band(Some(MIDNIGHT + 18 * 3_600)), 3);
+        assert_eq!(hour_band(None), 4);
+        let rows = [
+            // Owner order at night, old: protected keep.
+            row(1, "you", Some(MIDNIGHT + 2 * 3_600)),
+            // Agent rows 400 days old: purge candidates.
+            row(2, "theorem-109", Some(MIDNIGHT + 8 * 3_600)),
+            row(3, "ui-56", Some(MIDNIGHT + 9 * 3_600)),
+            // Unknown age: protected keep in its own band.
+            row(4, "api-56", None),
+        ];
+        let judged = hours(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows[0].band, "night");
+        assert_eq!(judged.rows[0].protected, 1);
+        assert_eq!(judged.rows[1].purge_candidates, 2);
+        assert_eq!(judged.rows[1].cold_permille(), 1000);
+        assert_eq!(judged.rows[4].band, "unknown");
+        assert_eq!(judged.rows[4].keep, 1);
+        assert_eq!(judged.coldest_band().map(|r| r.band), Some("morning"));
+        assert!(judged.summary_line().contains("4 messages by UTC hour band"));
+    }
+
+    #[test]
+    fn empty_store_hours_are_honest_zeroes() {
+        let judged = hours(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 5);
+        assert!(judged.coldest_band().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
