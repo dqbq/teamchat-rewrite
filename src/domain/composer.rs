@@ -88,6 +88,50 @@ pub fn reply_preview(target: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// How a reply target binds to the room being composed in. A reply
+/// is only meaningful inside its own room: previewing a target from
+/// another room would leak that room's body across the boundary the
+/// rooms exist to hold, so `CrossRoom` suppresses the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyBinding {
+    NoReply,
+    SameRoom,
+    CrossRoom,
+    Missing,
+}
+
+impl ReplyBinding {
+    pub fn name(self) -> &'static str {
+        match self {
+            ReplyBinding::NoReply => "no_reply",
+            ReplyBinding::SameRoom => "same_room",
+            ReplyBinding::CrossRoom => "cross_room",
+            ReplyBinding::Missing => "missing",
+        }
+    }
+
+    /// Only a same-room target may be previewed or replied to.
+    pub fn allows_reply(self) -> bool {
+        matches!(self, ReplyBinding::SameRoom)
+    }
+}
+
+/// Bind a reply target to the composer's room. `target_room_id` is
+/// `None` when no reply was named or the named message does not
+/// exist; `named` separates those two so the UI can say which.
+pub fn reply_binding(
+    composer_room_id: u64,
+    named: bool,
+    target_room_id: Option<u64>,
+) -> ReplyBinding {
+    match (named, target_room_id) {
+        (false, _) => ReplyBinding::NoReply,
+        (true, None) => ReplyBinding::Missing,
+        (true, Some(room_id)) if room_id == composer_room_id => ReplyBinding::SameRoom,
+        (true, Some(_)) => ReplyBinding::CrossRoom,
+    }
+}
+
 /// Decide the composer view for `draft`, optionally replying to a
 /// message whose body is `reply_target`.
 pub fn compose(draft: &str, reply_target: Option<&str>) -> ComposerView {
@@ -177,6 +221,23 @@ mod tests {
         assert!(preview.ends_with('…'));
         let exact = "ক".repeat(REPLY_PREVIEW_CHARS);
         assert_eq!(reply_preview(&exact), exact);
+    }
+
+    #[test]
+    fn reply_binding_separates_no_reply_missing_and_cross_room() {
+        assert_eq!(reply_binding(1, false, None), ReplyBinding::NoReply);
+        assert_eq!(reply_binding(1, true, None), ReplyBinding::Missing);
+        assert_eq!(reply_binding(1, true, Some(1)), ReplyBinding::SameRoom);
+        assert_eq!(reply_binding(1, true, Some(2)), ReplyBinding::CrossRoom);
+        assert!(ReplyBinding::SameRoom.allows_reply());
+        for binding in [
+            ReplyBinding::NoReply,
+            ReplyBinding::Missing,
+            ReplyBinding::CrossRoom,
+        ] {
+            assert!(!binding.allows_reply());
+        }
+        assert_eq!(ReplyBinding::CrossRoom.name(), "cross_room");
     }
 
     #[test]

@@ -9,9 +9,9 @@
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
-use crate::domain::composer::{DraftState, compose};
+use crate::domain::composer::{DraftState, compose, reply_binding};
 use crate::domain::roster::is_known_room;
-use crate::models::Message;
+use crate::models::{Message, Room};
 
 #[laravel::input]
 pub struct ComposerDraft {
@@ -43,13 +43,25 @@ pub async fn store(
         ));
     }
     let input: ComposerDraft = request.parse()?;
-    let (reply_body, reply_found) = match input.reply_to {
+    let room_id = Room::first_where(Room::name.eq(room.as_str()))
+        .await?
+        .map(|row| row.id)
+        .unwrap_or(0);
+    let (target_body, target_room_id) = match input.reply_to {
         Some(reply_to) => match Message::find(reply_to).await? {
-            Some(target) => (Some(target.body), true),
-            None => (None, false),
+            Some(target) => (Some(target.body), Some(target.room_id)),
+            None => (None, None),
         },
-        None => (None, false),
+        None => (None, None),
     };
+    let binding = reply_binding(room_id, input.reply_to.is_some(), target_room_id);
+    // Cross-room target: found, but its body stays in its own room.
+    let reply_body = if binding.allows_reply() {
+        target_body
+    } else {
+        None
+    };
+    let reply_found = target_room_id.is_some();
     let view = compose(input.body.as_deref().unwrap_or(""), reply_body.as_deref());
     Ok((
         StatusCode::OK,
@@ -65,6 +77,8 @@ pub async fn store(
             "mentions": view.mentions,
             "reply_preview": view.reply_preview,
             "reply_found": reply_found,
+            "reply_binding": binding.name(),
+            "reply_allowed": binding.allows_reply(),
         })),
     ))
 }
