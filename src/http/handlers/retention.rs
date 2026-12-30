@@ -439,3 +439,70 @@ pub async fn cohorts(request: Request) -> laravel::Result<(StatusCode, Json<Valu
         })),
     ))
 }
+
+/// Judge the store split by author under the live policy:
+/// owner first, busiest agents next, tail folded into
+/// `other_agents`, counts only. Owner proof first, exactly
+/// as `index`; a refused request reads nothing. Per-room
+/// totals ride along, and nothing is deleted or moved.
+pub async fn authors(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::authors(&rows, policy, now);
+    let authors: Vec<Value> = judged
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "name": row.name,
+                "owner": row.owner,
+                "total": row.total(),
+                "keep": row.keep,
+                "archive": row.archive,
+                "purge_candidates": row.purge_candidates,
+                "cold": row.cold(),
+            })
+        })
+        .collect();
+    let rooms: Vec<Value> = retention::live_rooms(&rows)
+        .iter()
+        .map(|room| {
+            let room_rows: Vec<LiveRow> =
+                rows.iter().filter(|r| &r.room == room).cloned().collect();
+            let room_authors = retention::authors(&room_rows, policy, now);
+            json!({
+                "room": room,
+                "total": room_authors.total(),
+                "distinct_authors": room_authors.distinct_authors,
+                "cold": room_authors.cold(),
+                "largest_author": room_authors.largest_author().map(|r| r.name.clone()),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "authors": {
+                "total": judged.total(),
+                "distinct_authors": judged.distinct_authors,
+                "cold": judged.cold(),
+                "rows": authors,
+                "summary": judged.summary_line(),
+            },
+            "rooms": rooms,
+        })),
+    ))
+}

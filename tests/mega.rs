@@ -73,3 +73,13 @@ async fn retention_cohorts_are_refused_without_owner_proof(app: Application) {
         .assert_forbidden()
         .assert_json(json!({ "error": "owner proof required" }));
 }
+
+#[laravel::test]
+async fn retention_authors_are_refused_without_owner_proof(app: Application) {
+    // Who carries the store is owner planning data: without
+    // proof the author split reads no rows and names nobody.
+    app.post("/api/owner/retention/authors")
+        .await
+        .assert_forbidden()
+        .assert_json(json!({ "error": "owner proof required" }));
+}

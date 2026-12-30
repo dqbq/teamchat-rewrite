@@ -149,6 +149,16 @@ type RetentionCohorts = {
   };
 };
 
+type RetentionAuthors = {
+  authors?: {
+    total?: number;
+    distinct_authors?: number;
+    cold?: number;
+    rows?: { name: string; owner: boolean; total: number; keep: number; archive: number; purge_candidates: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -218,6 +228,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [timelineBusy, setTimelineBusy] = useState(false);
   const [cohorts, setCohorts] = useState<RetentionCohorts | null>(null);
   const [cohortsBusy, setCohortsBusy] = useState(false);
+  const [authors, setAuthors] = useState<RetentionAuthors | null>(null);
+  const [authorsBusy, setAuthorsBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -236,6 +248,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setForecast(null);
         setTimeline(null);
         setCohorts(null);
+        setAuthors(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -293,6 +306,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setForecast(null);
         setTimeline(null);
         setCohorts(null);
+        setAuthors(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -384,6 +398,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.cohorts?.summary ?? 'Retention cohorts judged. Nothing deleted.');
   }
 
+  async function authorsRetention() {
+    if (!session || authorsBusy) return;
+    setAuthorsBusy(true);
+    const result = await postOwnerJson<RetentionAuthors>('/api/owner/retention/authors', session, {});
+    setAuthorsBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setAuthors(result.data);
+    setStatus(result.data.authors?.summary ?? 'Retention authors judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -394,6 +421,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setForecast(null);
         setTimeline(null);
         setCohorts(null);
+        setAuthors(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -706,6 +734,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {cohorts.cohorts.bands.filter((b) => b.total > 0).map((b) => (
                       <li key={b.label}>{b.label}: {b.total} ({b.keep} keep, {b.archive} archive, {b.purge_candidates} purge-candidates)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void authorsRetention(); }}
+            >
+              <button type="submit" disabled={authorsBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {authorsBusy ? 'Judging…' : 'By author'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Owner first, busiest agents next, tail folded. Counts only — deletes nothing.</span>
+            </form>
+            {authors?.authors ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{authors.authors.summary ?? 'Authors judged.'}</p>
+                {authors.authors.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {authors.authors.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.name}>{r.name}: {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates)</li>
                     ))}
                   </ul>
                 ) : null}

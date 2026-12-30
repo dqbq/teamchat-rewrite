@@ -1314,6 +1314,244 @@ mod cohort_tests {
     }
 }
 
+/// Most named agent authors the author view lists before
+/// folding the tail into `other_agents`. The owner reads
+/// who carries the store, not a census of every engineer
+/// who ever posted once; the fold keeps totals exact.
+pub const MAX_AUTHOR_ROWS: usize = 10;
+
+/// One author's rows split by current fate. Counts only —
+/// author names are roster data the owner already sees,
+/// bodies and ids stay out, exactly as in cohorts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorRow {
+    pub name: String,
+    pub owner: bool,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+}
+
+impl AuthorRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    /// Rows that would leave the hot room under the live
+    /// policy: archive plus purge-candidates.
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    fn blank(name: &str, owner: bool) -> Self {
+        Self {
+            name: name.to_string(),
+            owner,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+        }
+    }
+
+    fn add(&mut self, fate: Fate) {
+        match fate {
+            Fate::Keep => self.keep += 1,
+            Fate::Archive => self.archive += 1,
+            Fate::PurgeCandidate => self.purge_candidates += 1,
+        }
+    }
+
+    fn absorb(&mut self, other: &AuthorRow) {
+        self.keep += other.keep;
+        self.archive += other.archive;
+        self.purge_candidates += other.purge_candidates;
+    }
+}
+
+/// The store split by author under the live policy: the
+/// owner first (orders, kept forever), then the busiest
+/// agent authors, then every remaining agent folded into
+/// one `other_agents` row so the totals still add up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authors {
+    pub rows: Vec<AuthorRow>,
+    pub distinct_authors: usize,
+}
+
+impl Authors {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(AuthorRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(AuthorRow::cold).sum()
+    }
+
+    /// The author carrying the most rows, owner included.
+    /// Ties keep the earlier row, so the owner wins a tie:
+    /// orders are the shape the owner acts on first.
+    pub fn largest_author(&self) -> Option<&AuthorRow> {
+        self.rows
+            .iter()
+            .filter(|row| row.total() > 0)
+            .fold(None, |best: Option<&AuthorRow>, row| match best {
+                Some(current) if current.total() >= row.total() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention authors: store is empty".to_string();
+        }
+        let largest = self
+            .largest_author()
+            .map(|row| {
+                format!(
+                    "; largest author {} with {} messages",
+                    row.name,
+                    row.total()
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "retention authors: {} messages from {} authors, {} cold{}",
+            self.total(),
+            self.distinct_authors,
+            self.cold(),
+            largest
+        )
+    }
+}
+
+/// Bucket every live row by author and current fate. Pure:
+/// same rows, policy and now always give the same split,
+/// and nothing is deleted or moved. Reserved owner names
+/// fold into one owner row however they were cased; agent
+/// authors sort by total descending, name ascending on a
+/// tie, so the view is stable between reads. Safety keeps
+/// appear as `keep` under their author, so an author full
+/// of old keeps reads as protected history, not pressure.
+pub fn authors(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Authors {
+    let mut owner_row = AuthorRow::blank("owner", true);
+    let mut agents: Vec<AuthorRow> = Vec::new();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let fate = judge(&facts, policy, now_secs).0;
+        if facts.author == Author::Owner {
+            owner_row.add(fate);
+            continue;
+        }
+        match agents.iter_mut().find(|a| a.name == row.agent_name) {
+            Some(existing) => existing.add(fate),
+            None => {
+                let mut fresh = AuthorRow::blank(&row.agent_name, false);
+                fresh.add(fate);
+                agents.push(fresh);
+            }
+        }
+    }
+    let distinct_authors = agents.len() + usize::from(owner_row.total() > 0);
+    agents.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.name.cmp(&b.name)));
+    let mut out: Vec<AuthorRow> = Vec::new();
+    if owner_row.total() > 0 {
+        out.push(owner_row);
+    }
+    if agents.len() > MAX_AUTHOR_ROWS {
+        let tail = agents.split_off(MAX_AUTHOR_ROWS);
+        let mut other = AuthorRow::blank("other_agents", false);
+        for row in &tail {
+            other.absorb(row);
+        }
+        out.extend(agents);
+        out.push(other);
+    } else {
+        out.extend(agents);
+    }
+    Authors {
+        rows: out,
+        distinct_authors,
+    }
+}
+
+#[cfg(test)]
+mod author_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn row(id: i64, agent: &str, age_days: i64) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs: Some(NOW - age_days * SECS_PER_DAY),
+        }
+    }
+
+    #[test]
+    fn authors_split_by_fate_owner_first() {
+        // Live policy hot 14d / archive 180d: owner rows
+        // keep however old, agent rows age into archive
+        // then purge-candidate under their own name.
+        let rows = [
+            row(1, "you", 900),
+            row(2, "Owner", 900),
+            row(3, "theorem-101", 1),
+            row(4, "theorem-101", 30),
+            row(5, "theorem-101", 300),
+            row(6, "lean-54", 30),
+        ];
+        let judged = authors(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 6);
+        assert_eq!(judged.distinct_authors, 3);
+        assert_eq!(judged.rows[0].name, "owner");
+        assert_eq!(judged.rows[0].keep, 2);
+        assert_eq!(judged.rows[0].purge_candidates, 0);
+        assert_eq!(judged.rows[1].name, "theorem-101");
+        assert_eq!(judged.rows[1].keep, 1);
+        assert_eq!(judged.rows[1].archive, 1);
+        assert_eq!(judged.rows[1].purge_candidates, 1);
+        assert_eq!(judged.cold(), 3);
+        assert!(judged.summary_line().contains("6 messages from 3 authors"));
+    }
+
+    #[test]
+    fn tail_authors_fold_into_other_agents_totals_exact() {
+        let rows: Vec<LiveRow> = (0..MAX_AUTHOR_ROWS as i64 + 3)
+            .map(|i| row(i + 1, &format!("agent-{i:02}"), 1))
+            .collect();
+        let judged = authors(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), MAX_AUTHOR_ROWS + 3);
+        assert_eq!(judged.distinct_authors, MAX_AUTHOR_ROWS + 3);
+        assert_eq!(judged.rows.len(), MAX_AUTHOR_ROWS + 1);
+        let other = judged.rows.last().expect("fold row");
+        assert_eq!(other.name, "other_agents");
+        assert_eq!(other.total(), 3);
+    }
+
+    #[test]
+    fn ties_sort_by_name_and_empty_is_honest_zeroes() {
+        let rows = [row(1, "zeta", 1), row(2, "alpha", 1)];
+        let judged = authors(&rows, Policy::default(), NOW);
+        assert_eq!(judged.rows[0].name, "alpha");
+        assert_eq!(judged.largest_author().map(|r| r.name.as_str()), Some("alpha"));
+        let empty = authors(&[], Policy::default(), NOW);
+        assert_eq!(empty.total(), 0);
+        assert_eq!(empty.distinct_authors, 0);
+        assert_eq!(empty.largest_author(), None);
+        assert!(empty.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
