@@ -386,6 +386,15 @@ type RetentionMinutesOfDay = {
   };
 };
 
+type RetentionQuarterHoursOfDay = {
+  quarter_hours_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_quarter_hour?: string | null;
+    rows?: { quarter_hour: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -525,6 +534,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [hoursOfWeekBusy, setHoursOfWeekBusy] = useState(false);
   const [minutesOfDay, setMinutesOfDay] = useState<RetentionMinutesOfDay | null>(null);
   const [minutesOfDayBusy, setMinutesOfDayBusy] = useState(false);
+  const [quarterHoursOfDay, setQuarterHoursOfDay] = useState<RetentionQuarterHoursOfDay | null>(null);
+  const [quarterHoursOfDayBusy, setQuarterHoursOfDayBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -567,6 +578,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setDaysOfYear(null);
         setHoursOfWeek(null);
         setMinutesOfDay(null);
+        setQuarterHoursOfDay(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -1028,6 +1040,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.minutes_of_day?.summary ?? 'Retention minutes-of-day judged. Nothing deleted.');
   }
 
+  async function quarterHoursOfDayRetention() {
+    if (!session || quarterHoursOfDayBusy) return;
+    setQuarterHoursOfDayBusy(true);
+    const result = await postOwnerJson<RetentionQuarterHoursOfDay>('/api/owner/retention/quarter-hours-of-day', session, {});
+    setQuarterHoursOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setQuarterHoursOfDay(result.data);
+    setStatus(result.data.quarter_hours_of_day?.summary ?? 'Retention quarter-hours-of-day judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -1062,6 +1084,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setDaysOfYear(null);
         setHoursOfWeek(null);
         setMinutesOfDay(null);
+        setQuarterHoursOfDay(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1875,6 +1898,24 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {minutesOfDay.minutes_of_day.rows.map((r) => (
                       <li key={r.minute}>{r.minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void quarterHoursOfDayRetention(); }}>
+              <button type="submit" disabled={quarterHoursOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {quarterHoursOfDayBusy ? 'Judging…' : 'By quarter-hour-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily quarter-hours create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {quarterHoursOfDay?.quarter_hours_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{quarterHoursOfDay.quarter_hours_of_day.summary ?? 'Quarter-hours-of-day judged.'}</p>
+                {quarterHoursOfDay.quarter_hours_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {quarterHoursOfDay.quarter_hours_of_day.rows.map((r) => (
+                      <li key={r.quarter_hour}>{r.quarter_hour} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}

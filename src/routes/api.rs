@@ -59,6 +59,7 @@ pub fn routes(route: &mut Router) {
     route.post("/owner/retention/days-of-year", retention::days_of_year);
     route.post("/owner/retention/hours-of-week", retention::hours_of_week);
     route.post("/owner/retention/minutes-of-day", retention::minutes_of_day);
+    route.post("/owner/retention/quarter-hours-of-day", retention::quarter_hours_of_day);
     route.get("/owner/pinned", pinned::index);
     route.post("/owner/pinned", pinned::store);
     route.post("/import/legacy", legacy_import::store);
