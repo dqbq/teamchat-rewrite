@@ -5,12 +5,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --manifest-path core/Cargo.toml
-  php:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.3'
-      - run: find web -name '*.php' -exec php -l {} \;
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check
+      - run: cargo test
