@@ -322,6 +322,143 @@ pub fn page(listing: &PinListing, offset: usize, limit: usize) -> PinPage {
     }
 }
 
+/// What the owner asked the pin column to become. `Toggle`
+/// is the one-tap surface; explicit `Pin`/`Unpin` are the
+/// idempotent forms a retry can safely repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinAction {
+    Pin,
+    Unpin,
+    Toggle,
+}
+
+impl PinAction {
+    /// Parse the wire word, case-insensitive and trimmed.
+    /// Empty means toggle (the bare POST); anything else is
+    /// refused rather than guessed, so a typo never unpins
+    /// a kept decision by accident.
+    pub fn parse(raw: &str) -> Option<PinAction> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "toggle" => Some(PinAction::Toggle),
+            "pin" | "pinned" => Some(PinAction::Pin),
+            "unpin" | "unpinned" => Some(PinAction::Unpin),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            PinAction::Pin => "pin",
+            PinAction::Unpin => "unpin",
+            PinAction::Toggle => "toggle",
+        }
+    }
+
+    /// The pin state this action wants, given the current one.
+    pub fn target(&self, currently_pinned: bool) -> bool {
+        match self {
+            PinAction::Pin => true,
+            PinAction::Unpin => false,
+            PinAction::Toggle => !currently_pinned,
+        }
+    }
+}
+
+/// The judged write: whether the store must change at all.
+/// A no-op (pinning a pinned row) is success with
+/// `changed: false`, never an error and never a rewrite,
+/// so retention and ordering see no phantom update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinDecision {
+    pub message_id: i64,
+    pub action: PinAction,
+    pub was_pinned: bool,
+    pub pinned: bool,
+    pub changed: bool,
+}
+
+impl PinDecision {
+    pub fn summary_line(&self) -> String {
+        match (self.changed, self.pinned) {
+            (true, true) => format!("message {} pinned", self.message_id),
+            (true, false) => format!("message {} unpinned", self.message_id),
+            (false, true) => format!("message {} already pinned", self.message_id),
+            (false, false) => format!("message {} already unpinned", self.message_id),
+        }
+    }
+
+    /// Retention consequence in one word: pinned rows are
+    /// kept forever, unpinned rows return to normal ageing.
+    pub fn retention_label(&self) -> &'static str {
+        if self.pinned { "keep" } else { "age_normally" }
+    }
+}
+
+/// Judge one pin write. Message ids are store ids, so zero
+/// and negative ids are refused before any row is read;
+/// the handler maps `None` to a 422, not a 404, because the
+/// request itself is malformed rather than missing.
+pub fn decide_write(
+    message_id: i64,
+    currently_pinned: bool,
+    action: PinAction,
+) -> Option<PinDecision> {
+    if message_id <= 0 {
+        return None;
+    }
+    let pinned = action.target(currently_pinned);
+    Some(PinDecision {
+        message_id,
+        action,
+        was_pinned: currently_pinned,
+        pinned,
+        changed: pinned != currently_pinned,
+    })
+}
+
+/// Tally a batch of judged writes for the mega digest:
+/// how many rows actually changed versus honest no-ops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PinWriteTally {
+    pub total: usize,
+    pub changed: usize,
+    pub unchanged: usize,
+    pub now_pinned: usize,
+    pub now_unpinned: usize,
+}
+
+impl PinWriteTally {
+    pub fn summary_line(&self) -> String {
+        if self.total == 0 {
+            return "no pin writes".to_string();
+        }
+        format!(
+            "{} pin writes, {} changed, {} already in state",
+            self.total, self.changed, self.unchanged
+        )
+    }
+}
+
+pub fn tally_writes(decisions: &[PinDecision]) -> PinWriteTally {
+    let mut tally = PinWriteTally {
+        total: decisions.len(),
+        ..Default::default()
+    };
+    for decision in decisions {
+        if decision.changed {
+            tally.changed += 1;
+        } else {
+            tally.unchanged += 1;
+        }
+        if decision.pinned {
+            tally.now_pinned += 1;
+        } else {
+            tally.now_unpinned += 1;
+        }
+    }
+    tally
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,5 +611,71 @@ mod tests {
         assert!(!past.has_more);
         assert_eq!(page(&judged, 0, 0).limit, 1);
         assert_eq!(page(&judged, 0, 10_000).limit, PIN_LIST_CAP);
+    }
+
+    #[test]
+    fn action_words_parse_strictly() {
+        assert_eq!(PinAction::parse(""), Some(PinAction::Toggle));
+        assert_eq!(PinAction::parse(" Toggle "), Some(PinAction::Toggle));
+        assert_eq!(PinAction::parse("PIN"), Some(PinAction::Pin));
+        assert_eq!(PinAction::parse("pinned"), Some(PinAction::Pin));
+        assert_eq!(PinAction::parse("unpin"), Some(PinAction::Unpin));
+        assert_eq!(PinAction::parse("unpinned"), Some(PinAction::Unpin));
+        // A typo is refused, never guessed into an unpin.
+        assert_eq!(PinAction::parse("unpim"), None);
+        assert_eq!(PinAction::parse("delete"), None);
+        assert_eq!(PinAction::Pin.label(), "pin");
+        assert_eq!(PinAction::Unpin.label(), "unpin");
+        assert_eq!(PinAction::Toggle.label(), "toggle");
+    }
+
+    #[test]
+    fn write_decision_is_idempotent() {
+        let pin_new = decide_write(7, false, PinAction::Pin).unwrap();
+        assert!(pin_new.changed && pin_new.pinned && !pin_new.was_pinned);
+        assert_eq!(pin_new.summary_line(), "message 7 pinned");
+        assert_eq!(pin_new.retention_label(), "keep");
+
+        let pin_again = decide_write(7, true, PinAction::Pin).unwrap();
+        assert!(!pin_again.changed && pin_again.pinned);
+        assert_eq!(pin_again.summary_line(), "message 7 already pinned");
+
+        let unpin = decide_write(7, true, PinAction::Unpin).unwrap();
+        assert!(unpin.changed && !unpin.pinned);
+        assert_eq!(unpin.summary_line(), "message 7 unpinned");
+        assert_eq!(unpin.retention_label(), "age_normally");
+
+        let unpin_again = decide_write(7, false, PinAction::Unpin).unwrap();
+        assert!(!unpin_again.changed && !unpin_again.pinned);
+        assert_eq!(unpin_again.summary_line(), "message 7 already unpinned");
+
+        // Toggle always changes, both ways.
+        assert!(decide_write(7, false, PinAction::Toggle).unwrap().pinned);
+        assert!(!decide_write(7, true, PinAction::Toggle).unwrap().pinned);
+        assert!(decide_write(7, true, PinAction::Toggle).unwrap().changed);
+    }
+
+    #[test]
+    fn write_refuses_nonpositive_ids() {
+        assert_eq!(decide_write(0, false, PinAction::Pin), None);
+        assert_eq!(decide_write(-3, true, PinAction::Unpin), None);
+        assert!(decide_write(1, false, PinAction::Pin).is_some());
+    }
+
+    #[test]
+    fn write_tally_counts_changes_and_noops() {
+        let decisions = vec![
+            decide_write(1, false, PinAction::Pin).unwrap(),
+            decide_write(2, true, PinAction::Pin).unwrap(),
+            decide_write(3, true, PinAction::Toggle).unwrap(),
+        ];
+        let tally = tally_writes(&decisions);
+        assert_eq!(tally.total, 3);
+        assert_eq!(tally.changed, 2);
+        assert_eq!(tally.unchanged, 1);
+        assert_eq!(tally.now_pinned, 2);
+        assert_eq!(tally.now_unpinned, 1);
+        assert!(tally.summary_line().contains("2 changed"));
+        assert_eq!(tally_writes(&[]).summary_line(), "no pin writes");
     }
 }

@@ -1,5 +1,8 @@
 //! Pinned messages API: the owner's kept decisions,
-//! newest first — owner-only, read-only.
+//! newest first — owner-only. `index` reads them back;
+//! `store` is the one write: pin, unpin or toggle a
+//! single message, judged by `domain::pin::decide_write`
+//! so retries are idempotent no-ops, never rewrites.
 //!
 //! Pins are written to the store's pin column (migration
 //! 000002) and retention keeps pinned rows forever; this
@@ -13,6 +16,7 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use laravel::model::update;
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
@@ -113,6 +117,98 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 json!({ "bucket": bucket, "count": count })
             }).collect::<Vec<_>>(),
             "pinned": rows,
+        })),
+    ))
+}
+
+#[laravel::input]
+pub struct PinWrite {
+    message_id: i64,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+/// The one pin write. Owner proof is checked before the
+/// body is judged or any row is read, exactly as `index`;
+/// a refused request writes nothing. Unknown action words
+/// and non-positive ids are 422 (malformed request), a
+/// well-formed id with no row is 404, and an idempotent
+/// repeat is 200 with `changed: false` and no store write.
+pub async fn store(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let configured = std::env::var("TEAMCHAT_OWNER_TOKEN").ok();
+    let presented_token = request
+        .header("x-owner-token")
+        .map(str::to_owned)
+        .or_else(|| request.bearer_token().map(str::to_owned));
+    let presented_session = request.header("x-owner-session").map(str::to_owned);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let owner = token_proves_owner(configured.as_deref(), presented_token.as_deref())
+        || session_token::verify(configured.as_deref(), presented_session.as_deref(), now)
+            .is_some();
+    if !owner {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+
+    let input: PinWrite = request.parse()?;
+    let action_word = input.action.unwrap_or_default();
+    let Some(action) = pin::PinAction::parse(&action_word) else {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "unknown pin action",
+                "action": action_word,
+                "allowed": ["pin", "unpin", "toggle"],
+            })),
+        ));
+    };
+    if pin::decide_write(input.message_id, false, action).is_none() {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "message_id must be positive",
+                "message_id": input.message_id,
+            })),
+        ));
+    }
+
+    let Some(mut message) = Message::find(input.message_id as u64).await? else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "message not found",
+                "message_id": input.message_id,
+            })),
+        ));
+    };
+    let decision = pin::decide_write(input.message_id, message.pinned, action)
+        .expect("positive id already judged");
+    if decision.changed {
+        update!(message { pinned: decision.pinned }).await?;
+    }
+    let tally = pin::tally_writes(&[decision]);
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "message_id": decision.message_id,
+            "action": decision.action.label(),
+            "was_pinned": decision.was_pinned,
+            "pinned": decision.pinned,
+            "changed": decision.changed,
+            "summary": decision.summary_line(),
+            "retention": decision.retention_label(),
+            "tally": {
+                "total": tally.total,
+                "changed": tally.changed,
+                "unchanged": tally.unchanged,
+                "summary": tally.summary_line(),
+            },
         })),
     ))
 }
