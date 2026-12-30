@@ -41,6 +41,7 @@ pub fn routes(route: &mut Router) {
     route.post("/owner/retention/rooms", retention::rooms);
     route.post("/owner/retention/hours", retention::hours);
     route.post("/owner/retention/weekdays", retention::weekdays);
+    route.post("/owner/retention/months", retention::months);
     route.get("/owner/pinned", pinned::index);
     route.post("/owner/pinned", pinned::store);
     route.post("/import/legacy", legacy_import::store);

@@ -212,6 +212,17 @@ type RetentionWeekdays = {
   };
 };
 
+type RetentionMonths = {
+  months?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_month?: string | null;
+    rows?: { month: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -293,6 +304,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [hoursBusy, setHoursBusy] = useState(false);
   const [weekdays, setWeekdays] = useState<RetentionWeekdays | null>(null);
   const [weekdaysBusy, setWeekdaysBusy] = useState(false);
+  const [months, setMonths] = useState<RetentionMonths | null>(null);
+  const [monthsBusy, setMonthsBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -317,6 +330,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setRooms(null);
         setHours(null);
         setWeekdays(null);
+    setMonths(null);
+        setMonths(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -544,6 +559,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     }
     setWeekdays(result.data);
     setStatus(result.data.weekdays?.summary ?? 'Retention weekdays judged. Nothing deleted.');
+  }
+
+  async function monthsRetention() {
+    if (!session || monthsBusy) return;
+    setMonthsBusy(true);
+    const result = await postOwnerJson<RetentionMonths>('/api/owner/retention/months', session, {});
+    setMonthsBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setMonths(result.data);
+    setStatus(result.data.months?.summary ?? 'Retention months judged. Nothing deleted.');
   }
 
   function lock() {
@@ -1000,6 +1028,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {weekdays.weekdays.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.day}>{r.day} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void monthsRetention(); }}
+            >
+              <button type="submit" disabled={monthsBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {monthsBusy ? 'Judging…' : 'By month'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC calendar months create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {months?.months ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{months.months.summary ?? 'Months judged.'}</p>
+                {months.months.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {months.months.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.month}>{r.month} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
