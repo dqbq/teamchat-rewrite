@@ -19,3 +19,5 @@ pub mod chat;
 pub mod legacy_import;
 pub mod roster;
 pub mod session;
+pub mod import_runner;
+pub mod posting;

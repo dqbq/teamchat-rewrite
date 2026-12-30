@@ -21,3 +21,10 @@ async fn the_api_health_check_is_ok(app: Application) {
         .assert_ok()
         .assert_json(json!({ "ok": true }));
 }
+
+#[laravel::test]
+async fn room_messages_are_honestly_empty_before_import(app: Application) {
+    app.get("/api/rooms/agi-lab/messages").await.assert_ok().assert_json(
+        json!({ "room": "agi-lab", "messages": [], "imported": false }),
+    );
+}
