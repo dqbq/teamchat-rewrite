@@ -223,6 +223,17 @@ type RetentionMonths = {
   };
 };
 
+type RetentionQuarters = {
+  quarters?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_quarter?: string | null;
+    rows?: { quarter: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type PinWriteResult = {
   message_id?: number;
   action?: string;
@@ -306,6 +317,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [weekdaysBusy, setWeekdaysBusy] = useState(false);
   const [months, setMonths] = useState<RetentionMonths | null>(null);
   const [monthsBusy, setMonthsBusy] = useState(false);
+  const [quarters, setQuarters] = useState<RetentionQuarters | null>(null);
+  const [quartersBusy, setQuartersBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -330,8 +343,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setRooms(null);
         setHours(null);
         setWeekdays(null);
-    setMonths(null);
         setMonths(null);
+        setQuarters(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -574,6 +587,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.months?.summary ?? 'Retention months judged. Nothing deleted.');
   }
 
+  async function quartersRetention() {
+    if (!session || quartersBusy) return;
+    setQuartersBusy(true);
+    const result = await postOwnerJson<RetentionQuarters>('/api/owner/retention/quarters', session, {});
+    setQuartersBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setQuarters(result.data);
+    setStatus(result.data.quarters?.summary ?? 'Retention quarters judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -590,6 +616,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setRooms(null);
         setHours(null);
         setWeekdays(null);
+        setMonths(null);
+        setQuarters(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1049,6 +1077,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {months.months.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.month}>{r.month} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void quartersRetention(); }}
+            >
+              <button type="submit" disabled={quartersBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {quartersBusy ? 'Judging…' : 'By quarter'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC calendar quarters create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {quarters?.quarters ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{quarters.quarters.summary ?? 'Quarters judged.'}</p>
+                {quarters.quarters.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {quarters.quarters.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.quarter}>{r.quarter} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}

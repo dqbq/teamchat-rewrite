@@ -2684,6 +2684,207 @@ mod month_tests {
     }
 }
 
+/// UTC calendar quarters for the posted-at split, Q1 first,
+/// unknown last: which quarters create cold pressure.
+pub const QUARTERS: [&str; 5] = ["q1", "q2", "q3", "q4", "unknown"];
+
+/// Quarter index for a posted-at timestamp (UTC, Q1=0),
+/// derived from the calendar month above so the two splits
+/// can never disagree. Unknown age stays protected.
+pub fn quarter(posted_at_secs: Option<i64>) -> usize {
+    let m = month(posted_at_secs);
+    if m >= 12 { 4 } else { m / 3 }
+}
+
+/// One UTC calendar quarter's rows split by current fate,
+/// protected share named, mirroring the month split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarterRow {
+    pub quarter: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl QuarterRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC calendar quarter under the live
+/// policy. Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quarters {
+    pub rows: Vec<QuarterRow>,
+}
+
+impl Quarters {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(QuarterRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(QuarterRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Quarter with most cold rows; ties keep earliest.
+    pub fn coldest_quarter(&self) -> Option<&QuarterRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&QuarterRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention quarters: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_quarter()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.quarter, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention quarters: {} messages by UTC calendar quarter, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC calendar quarter and current
+/// fate. Pure, fixed Q1-first order, deletes nothing.
+pub fn quarters(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Quarters {
+    let mut out: Vec<QuarterRow> = QUARTERS
+        .iter()
+        .map(|quarter| QuarterRow {
+            quarter,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = quarter(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    Quarters { rows: out }
+}
+
+#[cfg(test)]
+mod quarter_tests {
+    use super::*;
+
+    // 2026-03-31 / 2026-04-01 00:00:00 UTC, Q1/Q2 boundary.
+    const MAR_31: i64 = 1_774_915_200;
+    const APR_01: i64 = 1_775_001_600;
+    // 2026-06-30 / 2026-07-01, Q2/Q3 boundary.
+    const JUN_30: i64 = 1_782_777_600;
+    const JUL_01: i64 = 1_782_864_000;
+    // 2026-09-30 / 2026-10-01, Q3/Q4 boundary.
+    const SEP_30: i64 = 1_790_726_400;
+    const OCT_01: i64 = 1_790_812_800;
+    // 2026-12-30 00:00:00 UTC.
+    const DECEMBER: i64 = 1_798_588_800;
+    const NOW: i64 = DECEMBER + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn quarters_split_by_utc_quarter_and_fate() {
+        assert_eq!(quarter(Some(MAR_31)), 0);
+        assert_eq!(quarter(Some(APR_01)), 1);
+        assert_eq!(quarter(Some(JUN_30)), 1);
+        assert_eq!(quarter(Some(JUL_01)), 2);
+        assert_eq!(quarter(Some(SEP_30)), 2);
+        assert_eq!(quarter(Some(OCT_01)), 3);
+        assert_eq!(quarter(Some(DECEMBER)), 3);
+        assert_eq!(quarter(None), 4);
+        let rows = [
+            row(1, "you", Some(MAR_31)),
+            row(2, "theorem-115", Some(DECEMBER)),
+            row(3, "ui-59", Some(OCT_01)),
+            row(4, "api-59", None),
+        ];
+        let judged = quarters(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows[0].quarter, "q1");
+        assert_eq!(judged.rows[0].protected, 1);
+        assert_eq!(judged.rows[3].purge_candidates, 2);
+        assert_eq!(judged.rows[3].cold_permille(), 1000);
+        assert_eq!(judged.rows[4].quarter, "unknown");
+        assert_eq!(judged.rows[4].keep, 1);
+        assert_eq!(judged.coldest_quarter().map(|r| r.quarter), Some("q4"));
+        assert!(judged
+            .summary_line()
+            .contains("4 messages by UTC calendar quarter"));
+    }
+
+    #[test]
+    fn empty_store_quarters_are_honest_zeroes() {
+        let judged = quarters(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 5);
+        assert!(judged.coldest_quarter().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
