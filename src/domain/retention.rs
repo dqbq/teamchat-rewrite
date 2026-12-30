@@ -3535,6 +3535,220 @@ mod half_tests {
     }
 }
 
+/// UTC meteorological seasons for the posted-at split,
+/// winter (December-February) first, then spring
+/// (March-May), summer (June-August), autumn
+/// (September-November), unknown last: which seasons
+/// create cold pressure.
+pub const SEASONS: [&str; 5] = ["winter", "spring", "summer", "autumn", "unknown"];
+
+/// Season index for a posted-at timestamp (UTC), derived
+/// from the same month split so the two can never
+/// disagree. Unknown age lands in its own bucket and
+/// stays protected.
+pub fn season(posted_at_secs: Option<i64>) -> usize {
+    match month(posted_at_secs) {
+        11 | 0 | 1 => 0,
+        2..=4 => 1,
+        5..=7 => 2,
+        8..=10 => 3,
+        _ => 4,
+    }
+}
+
+/// One UTC meteorological season's rows split by current
+/// fate, protected share named, mirroring the half split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonRow {
+    pub season: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl SeasonRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC meteorological season under the
+/// live policy. Winter + spring + summer + autumn +
+/// unknown always sums to the live rows. Counts only,
+/// deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seasons {
+    pub rows: Vec<SeasonRow>,
+}
+
+impl Seasons {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(SeasonRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(SeasonRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Season with most cold rows; ties keep winter first.
+    pub fn coldest_season(&self) -> Option<&SeasonRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&SeasonRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention seasons: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_season()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.season, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention seasons: {} messages by UTC meteorological season, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC meteorological season and
+/// current fate. Pure, fixed winter-first order, deletes
+/// nothing.
+pub fn seasons(rows: &[LiveRow], policy: Policy, now_secs: i64) -> Seasons {
+    let mut out: Vec<SeasonRow> = SEASONS
+        .iter()
+        .map(|season| SeasonRow {
+            season,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = season(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    Seasons { rows: out }
+}
+
+#[cfg(test)]
+mod season_tests {
+    use super::*;
+
+    // 2026-03-15 00:00:00 UTC, spring.
+    const MARCH: i64 = 1_773_532_800;
+    // 2026-06-30 00:00:00 UTC, summer.
+    const JUNE_END: i64 = 1_782_777_600;
+    // 2026-09-15 00:00:00 UTC, autumn.
+    const SEPTEMBER: i64 = 1_789_430_400;
+    // 2026-12-30 00:00:00 UTC, winter.
+    const DECEMBER: i64 = 1_798_588_800;
+    const NOW: i64 = DECEMBER + 400 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "agi-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn seasons_split_by_utc_season_and_fate() {
+        let rows = [
+            row(1, "you", Some(0)),
+            row(2, "theorem-121", Some(MARCH)),
+            row(3, "ui-62", Some(JUNE_END)),
+            row(4, "api-62", Some(JUNE_END + SECS_PER_DAY)),
+            row(5, "db-62", Some(SEPTEMBER)),
+            row(6, "arch-63", Some(DECEMBER)),
+            row(7, "data-58", None),
+        ];
+        let judged = seasons(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 7);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.rows[0].season, "winter");
+        assert_eq!(judged.rows[0].total(), 2);
+        assert_eq!(judged.rows[0].protected, 1);
+        assert_eq!(judged.rows[0].cold_permille(), 500);
+        assert_eq!(judged.rows[1].season, "spring");
+        assert_eq!(judged.rows[1].total(), 1);
+        assert_eq!(judged.rows[2].season, "summer");
+        assert_eq!(judged.rows[2].total(), 2);
+        assert_eq!(judged.rows[2].purge_candidates, 2);
+        assert_eq!(judged.rows[2].cold_permille(), 1000);
+        assert_eq!(judged.rows[3].season, "autumn");
+        assert_eq!(judged.rows[3].total(), 1);
+        assert_eq!(judged.cold(), 5);
+        assert_eq!(judged.rows[4].season, "unknown");
+        assert_eq!(judged.rows[4].keep, 1);
+        assert_eq!(judged.coldest_season().map(|r| r.season), Some("summer"));
+        assert!(judged
+            .summary_line()
+            .contains("7 messages by UTC meteorological season"));
+    }
+
+    #[test]
+    fn empty_store_seasons_are_honest_zeroes() {
+        let judged = seasons(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 5);
+        assert_eq!(judged.rows[4].season, "unknown");
+        assert!(judged.coldest_season().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 /// Days from civil date (Howard Hinnant's algorithm), so a
 /// stored `YYYY-MM-DD` can become unix seconds without a
 /// date crate. Exact for the proleptic Gregorian calendar.
