@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod composer;
+pub mod digest;
 pub mod legacy_import;
 pub mod mega;
 pub mod messages;

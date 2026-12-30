@@ -12,7 +12,10 @@ use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
+use crate::domain::alerts;
 use crate::domain::ci;
+use crate::domain::digest;
+use crate::domain::history;
 use crate::domain::hardware;
 use crate::domain::io;
 use crate::domain::owner::token_proves_owner;
@@ -37,6 +40,12 @@ static LAST_MEMORY_SAMPLE: Mutex<Option<(f64, Instant)>> = Mutex::new(None);
 
 /// Last CPU-busy percent, same two-sample trend rule.
 static LAST_CPU_BUSY_SAMPLE: Mutex<Option<(f64, Instant)>> = Mutex::new(None);
+
+/// Held mega samples for history stats/sparkline. Owner-only
+/// endpoint, same gate as every metric here.
+static HISTORY: Mutex<history::SampleHistory> = Mutex::new(history::SampleHistory::new(
+    history::HISTORY_CAPACITY,
+));
 
 fn cpu_trend_two_sample(
     current_busy_percent: Option<f64>,
@@ -211,6 +220,48 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
             .iter()
             .map(|r| thresholds::net_rate_level(r.rx_bytes_per_sec, r.tx_bytes_per_sec)),
     );
+    let overall = thresholds::mega_overall(
+        &levels,
+        disk_rate_level,
+        net_rate_level,
+        cpu_trend,
+        memory_trend,
+    );
+    let alert_list = alerts::alerts_for(
+        &levels,
+        disk_rate_level,
+        net_rate_level,
+        cpu_trend,
+        memory_trend,
+    );
+    let (history_json, spark_cpu, spark_memory) = match HISTORY.lock() {
+        Ok(mut held) => {
+            held.push(history::MegaSample::new(
+                now,
+                cpu_busy_percent,
+                memory.map(|m| m.used_percent()),
+                load.map(|l| l.one),
+                overall,
+            ));
+            let cpu_stats = held.cpu_stats();
+            let memory_stats = held.memory_stats();
+            (
+                json!({
+                    "samples": held.len(),
+                    "span_secs": held.span_secs(),
+                    "worst_overall": held.worst_overall().label(),
+                    "warn_or_worse_samples": held.count_at_least(thresholds::Level::Warn),
+                    "cpu_average_percent": cpu_stats.map(|s| s.average),
+                    "cpu_max_percent": cpu_stats.map(|s| s.max),
+                    "memory_average_percent": memory_stats.map(|s| s.average),
+                    "memory_max_percent": memory_stats.map(|s| s.max),
+                }),
+                held.cpu_sparkline(),
+                held.memory_sparkline(),
+            )
+        }
+        Err(_) => (json!({ "samples": 0 }), String::new(), String::new()),
+    };
     let gate = software::stamped_gate_progress();
     let sw = software::summary();
     let ci_state = ci::from_env();
@@ -277,15 +328,21 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                     "io_error_total": io_errors,
                     "disk_rate": disk_rate_level.label(),
                     "net_rate": net_rate_level.label(),
-                    "overall": thresholds::mega_overall(
-                        &levels,
-                        disk_rate_level,
-                        net_rate_level,
-                        cpu_trend,
-                        memory_trend,
-                    ).label(),
+                    "overall": overall.label(),
                 },
             },
+            "alerts": {
+                "summary": alerts::alert_summary(&alert_list),
+                "items": alert_list.iter().map(|a| json!({
+                    "metric": a.metric,
+                    "level": a.level.label(),
+                    "headline": a.headline,
+                    "check_next": a.check_next,
+                })).collect::<Vec<_>>(),
+            },
+            "history": history_json,
+            "sparkline": { "cpu": spark_cpu, "memory": spark_memory },
+            "digest": digest::team_paragraph(),
             "system": {
                 "load_one": load.map(|l| l.one),
                 "load_five": load.map(|l| l.five),

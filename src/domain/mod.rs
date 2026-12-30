@@ -31,3 +31,7 @@ pub mod io;
 pub mod software;
 pub mod ci;
 pub mod thresholds;
+pub mod alerts;
+pub mod digest;
+pub mod export;
+pub mod history;

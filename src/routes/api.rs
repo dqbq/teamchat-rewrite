@@ -3,7 +3,7 @@ use serde_json::json;
 
 use crate::domain::roster::{AGENTS, TASKS};
 use crate::http::handlers::{
-    composer, legacy_import, mega, messages, owner_session, presence, search,
+    composer, digest, legacy_import, mega, messages, owner_session, presence, search,
 };
 
 pub fn routes(route: &mut Router) {
@@ -23,6 +23,8 @@ pub fn routes(route: &mut Router) {
     route.post("/rooms/{room}/search", search::store);
     route.post("/agents/{agent}/heartbeat", presence::heartbeat);
     route.get("/presence", presence::index);
+    route.get("/digest", digest::index);
+    route.get("/rooms/{room}/digest", digest::show);
     route.post("/owner/session", owner_session::store);
     route.get("/owner/mega", mega::index);
     route.post("/import/legacy", legacy_import::store);
