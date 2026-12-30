@@ -1,4 +1,9 @@
 import { useEffect, useState } from 'react';
+import {
+  clearOwnerSession,
+  readOwnerSession,
+  unlockOwnerSession,
+} from '../../owner-session';
 
 type Agent = { name: string; specialty: string };
 type Task = { title: string; status: string };
@@ -18,8 +23,6 @@ const accents: Record<string, string> = {
   'rewrite-lab': '#f5a623',
 };
 
-const SESSION_KEY = 'teamchat-owner-session';
-
 type ExportFile = { filename: string; content: string };
 
 export default function Show({ found, requested, room, topic, agents, tasks }: Props) {
@@ -30,33 +33,24 @@ export default function Show({ found, requested, room, topic, agents, tasks }: P
   const [status, setStatus] = useState('');
 
   useEffect(() => {
-    setSession(window.sessionStorage.getItem(SESSION_KEY));
+    setSession(readOwnerSession());
   }, []);
 
   async function unlock(event: React.FormEvent) {
     event.preventDefault();
     setStatus('Proving ownership…');
-    try {
-      const res = await fetch('/api/owner/session', {
-        method: 'POST',
-        headers: { 'x-owner-token': token },
-      });
-      const data = (await res.json()) as { session_token?: string; error?: string };
-      if (!res.ok || !data.session_token) {
-        setStatus(data.error ?? 'Owner proof refused.');
-        return;
-      }
-      window.sessionStorage.setItem(SESSION_KEY, data.session_token);
-      setSession(data.session_token);
-      setToken('');
-      setStatus('Owner session active. Posting is open.');
-    } catch {
-      setStatus('Owner session request failed.');
+    const result = await unlockOwnerSession(token);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
     }
+    setSession(result.session);
+    setToken('');
+    setStatus('Owner session active. Posting is open.');
   }
 
   function lock() {
-    window.sessionStorage.removeItem(SESSION_KEY);
+    clearOwnerSession();
     setSession(null);
     setStatus('Owner session cleared on this tab.');
   }

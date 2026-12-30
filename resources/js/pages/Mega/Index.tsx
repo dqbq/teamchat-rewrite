@@ -1,18 +1,54 @@
-// Mega dashboard UI proof (rewrite-lab, owner gate before live route).
-// Renders the three mega layers — hardware, system, software — from
-// the owner-only /api/owner/mega payload shape. No data is fetched
-// here and no metric is invented: absent layers render as absent.
+// Mega dashboard (rewrite-lab): hardware, system and software in
+// one owner-only dashboard. The page shell carries no metrics; the
+// numbers come from GET /api/owner/mega, fetched only after the
+// owner unlocks a session (shared helper, sessionStorage only,
+// owner token never persisted). Absent layers render as absent —
+// no metric is invented client-side.
+
+import { useEffect, useState } from 'react';
+import {
+  clearOwnerSession,
+  describeLifetime,
+  fetchOwnerJson,
+  readOwnerSession,
+  unlockOwnerSession,
+} from '../../owner-session';
+
+type DiskRate = {
+  name: string;
+  read_bytes_per_sec?: number | null;
+  written_bytes_per_sec?: number | null;
+  level?: string;
+};
+
+type NetRate = {
+  name: string;
+  rx_bytes_per_sec?: number | null;
+  tx_bytes_per_sec?: number | null;
+  level?: string;
+};
 
 type Mega = {
   hardware?: {
     cpu_model?: string | null; cpu_cores?: number; memory_used_percent?: number | null;
     cpu_busy_percent?: number | null; cpu_sample_age_secs?: number | null;
-    thresholds?: { cpu?: string; memory?: string; load?: string; procs?: string; io_errors?: string; overall?: string };
+    procs_running?: number | null;
+    memory_trend?: string; memory_trend_delta_pp?: number | null;
+    cpu_trend?: string; cpu_trend_delta_pp?: number | null;
+    io_sample_age_secs?: number | null;
+    disk_rates?: DiskRate[];
+    net_rates?: NetRate[];
+    thresholds?: { cpu?: string; memory?: string; load?: string; procs?: string; io_errors?: string; disk_rate?: string; net_rate?: string; overall?: string };
   };
-  system?: { load_one?: number | null; uptime_secs?: number | null; memory_health?: string | null };
+  system?: {
+    load_one?: number | null; load_five?: number | null; load_fifteen?: number | null;
+    uptime_secs?: number | null; memory_health?: string | null; load_health?: string | null;
+  };
   software?: {
     rooms?: number; agents?: number; tasks_working?: number; tasks_open?: number;
     health?: string; line_gate?: number;
+    lines_stamped?: number | null; lines_remaining?: number | null;
+    line_gate_percent?: number | null; version_claim_allowed?: boolean;
     ci?: { label?: string; sha?: string | null; run_id?: number | null; green?: boolean };
     room_rows?: { room: string; agents: number; tasks: number }[];
   };
@@ -39,40 +75,209 @@ function Layer({ title, children }: { title: string; children: React.ReactNode }
   );
 }
 
-export default function Index({ mega }: { mega?: Mega }) {
+function percent(value: number | null | undefined): string {
+  return value != null ? `${value.toFixed(1)}%` : '—';
+}
+
+function rate(value: number | null | undefined): string {
+  if (value == null) return 'unknown (needs two samples)';
+  if (value < 1024) return `${value.toFixed(0)} B/s`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB/s`;
+  return `${(value / (1024 * 1024)).toFixed(2)} MiB/s`;
+}
+
+function trend(label: string | undefined, deltaPp: number | null | undefined): string {
+  if (!label || label === 'unknown') return 'unknown';
+  if (deltaPp == null) return label;
+  const sign = deltaPp > 0 ? '+' : '';
+  return `${label} (${sign}${deltaPp.toFixed(1)} pp)`;
+}
+
+function uptime(secs: number | null | undefined): string {
+  if (secs == null) return '—';
+  const days = Math.floor(secs / 86400);
+  const hours = Math.floor((secs % 86400) / 3600);
+  const minutes = Math.floor((secs % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
+}
+
+export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
+  const [mega, setMega] = useState<Mega | null>(initialMega ?? null);
+  const [session, setSession] = useState<string | null>(null);
+  const [token, setToken] = useState('');
+  const [status, setStatus] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  async function load(activeSession: string) {
+    setLoading(true);
+    const result = await fetchOwnerJson<Mega>('/api/owner/mega', activeSession);
+    setLoading(false);
+    if (!result.ok) {
+      if (result.refused) {
+        // Dead or expired session: drop it and ask for proof again
+        // instead of leaving a dashboard that can never refresh.
+        clearOwnerSession();
+        setSession(null);
+        setMega(null);
+        setStatus('Owner session refused or expired. Unlock again.');
+      } else {
+        setStatus(result.error);
+      }
+      return;
+    }
+    setMega(result.data);
+    setStatus('Mega numbers are live from this machine.');
+  }
+
+  useEffect(() => {
+    const held = readOwnerSession();
+    if (held) {
+      setSession(held);
+      void load(held);
+    }
+    // Load once on mount with the tab's held session, if any.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function unlock(event: React.FormEvent) {
+    event.preventDefault();
+    setStatus('Proving ownership…');
+    const result = await unlockOwnerSession(token);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setToken('');
+    setSession(result.session);
+    setStatus(describeLifetime(result.lifetimeSecs));
+    await load(result.session);
+  }
+
+  function lock() {
+    clearOwnerSession();
+    setSession(null);
+    setMega(null);
+    setStatus('Owner session cleared on this tab. Metrics hidden.');
+  }
+
   const ci = mega?.software?.ci;
+  const diskRates = mega?.hardware?.disk_rates ?? [];
+  const netRates = mega?.hardware?.net_rates ?? [];
   return (
     <main className="min-h-dvh bg-[#0b0e1a] text-[#eef1ff]">
       <div className="mx-auto w-full max-w-3xl px-5 py-10 sm:py-14">
         <p className="text-sm font-medium tracking-[0.18em] text-[#7c5cff] uppercase">Teamchat · Owner only</p>
         <h1 className="mt-2 text-3xl font-semibold tracking-tight sm:text-4xl">Mega system</h1>
         <p className="mt-3 max-w-xl text-[#9aa5c7]">Hardware, system and software in one dashboard. Metrics are the owner&apos;s alone.</p>
+
+        <section className="mt-8 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
+          {session ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => void load(session)}
+                disabled={loading}
+                className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+              >
+                {loading ? 'Refreshing…' : 'Refresh numbers'}
+              </button>
+              <button
+                type="button"
+                onClick={lock}
+                className="rounded-xl border border-[#232b4a] px-4 py-2 text-sm text-[#c6cdea]"
+              >
+                Lock owner session
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Session held in this tab only.</span>
+            </div>
+          ) : (
+            <form onSubmit={unlock} className="flex flex-wrap items-center gap-3">
+              <label className="sr-only" htmlFor="mega-owner-token">Owner token</label>
+              <input
+                id="mega-owner-token"
+                type="password"
+                autoComplete="off"
+                value={token}
+                onChange={(event) => setToken(event.target.value)}
+                placeholder="Owner token"
+                className="min-w-56 flex-1 rounded-xl border border-[#232b4a] bg-[#0b0e1a] px-4 py-2 text-sm text-[#eef1ff]"
+              />
+              <button
+                type="submit"
+                disabled={!token}
+                className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+              >
+                Unlock mega numbers
+              </button>
+            </form>
+          )}
+          {status ? <p className="mt-3 text-sm text-[#9aa5c7]" role="status">{status}</p> : null}
+        </section>
+
         {!mega ? (
-          <p className="mt-10 rounded-2xl border border-dashed border-[#232b4a] p-6 text-[#9aa5c7]">No mega payload yet. Owner proof unlocks the live numbers.</p>
+          <p className="mt-6 rounded-2xl border border-dashed border-[#232b4a] p-6 text-[#9aa5c7]">No mega payload yet. Owner proof unlocks the live numbers.</p>
         ) : (
-          <div className="mt-10 grid gap-4 sm:grid-cols-3">
+          <div className="mt-6 grid gap-4 sm:grid-cols-3">
             <Layer title="Hardware">
               <p>{mega.hardware?.cpu_model ?? 'CPU unknown'}</p>
-              <p>{mega.hardware?.cpu_cores ?? '—'} cores</p>
-              <p>CPU busy {mega.hardware?.cpu_busy_percent != null ? `${mega.hardware.cpu_busy_percent.toFixed(1)}%` : 'unknown (first sample)'}</p>
-              <p>Memory used {mega.hardware?.memory_used_percent ?? '—'}%</p>
+              <p>{mega.hardware?.cpu_cores ?? '—'} cores · {mega.hardware?.procs_running ?? '—'} running</p>
+              <p>CPU busy {mega.hardware?.cpu_busy_percent != null ? percent(mega.hardware.cpu_busy_percent) : 'unknown (first sample)'}</p>
+              <p>CPU trend {trend(mega.hardware?.cpu_trend, mega.hardware?.cpu_trend_delta_pp)}</p>
+              <p>Memory used {percent(mega.hardware?.memory_used_percent)}</p>
+              <p>Memory trend {trend(mega.hardware?.memory_trend, mega.hardware?.memory_trend_delta_pp)}</p>
               <p>Thresholds cpu {mega.hardware?.thresholds?.cpu ?? 'unknown'} · memory {mega.hardware?.thresholds?.memory ?? 'unknown'} · load {mega.hardware?.thresholds?.load ?? 'unknown'}</p>
+              <p>Disk {mega.hardware?.thresholds?.disk_rate ?? 'unknown'} · network {mega.hardware?.thresholds?.net_rate ?? 'unknown'} · io errors {mega.hardware?.thresholds?.io_errors ?? 'unknown'}</p>
               <p>Overall {mega.hardware?.thresholds?.overall ?? 'unknown'}</p>
             </Layer>
             <Layer title="System">
-              <p>Load {mega.system?.load_one ?? '—'}</p>
-              <p>Uptime {mega.system?.uptime_secs ?? '—'}s</p>
+              <p>Load {mega.system?.load_one ?? '—'} / {mega.system?.load_five ?? '—'} / {mega.system?.load_fifteen ?? '—'}</p>
+              <p>Uptime {uptime(mega.system?.uptime_secs)}</p>
               <p>Memory health {mega.system?.memory_health ?? 'unknown'}</p>
+              <p>Load health {mega.system?.load_health ?? 'unknown'}</p>
             </Layer>
             <Layer title="Software">
               <p>{mega.software?.rooms ?? '—'} rooms · {mega.software?.agents ?? '—'} agents</p>
               <p>{mega.software?.tasks_working ?? '—'} working · {mega.software?.tasks_open ?? '—'} open</p>
               <p>Health {mega.software?.health ?? 'unknown'} · gate {mega.software?.line_gate ?? '—'} lines</p>
+              <p>
+                Lines stamped {mega.software?.lines_stamped ?? '—'}
+                {mega.software?.lines_remaining != null ? ` · ${mega.software.lines_remaining} to gate` : ''}
+                {mega.software?.line_gate_percent != null ? ` (${mega.software.line_gate_percent.toFixed(1)}%)` : ''}
+              </p>
+              <p>Version claim {mega.software?.version_claim_allowed ? 'allowed by gate' : 'not yet — gate first'}</p>
               <p>CI {ci?.label ?? 'unknown'}{ci?.green && ci.run_id ? ` · run ${ci.run_id}` : ''}</p>
               {ci?.sha ? <p className="truncate font-mono text-xs">{ci.sha}</p> : null}
             </Layer>
           </div>
         )}
+
+        {mega && (diskRates.length > 0 || netRates.length > 0) ? (
+          <section className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
+            <h2 className="text-sm font-medium tracking-[0.18em] text-[#7c5cff] uppercase">Disk &amp; network rates</h2>
+            <p className="mt-2 text-sm text-[#9aa5c7]">
+              Two-sample rates
+              {mega.hardware?.io_sample_age_secs != null ? ` over ${mega.hardware.io_sample_age_secs}s` : ''}.
+              First read after unlock honestly reports unknown.
+            </p>
+            <ul className="mt-3 space-y-2">
+              {diskRates.map((disk) => (
+                <li key={`disk-${disk.name}`} className="flex flex-wrap justify-between gap-2 rounded-xl border border-[#232b4a] px-4 py-3 text-sm">
+                  <span>{disk.name} · {disk.level ?? 'unknown'}</span>
+                  <span className="text-[#9aa5c7]">read {rate(disk.read_bytes_per_sec)} · written {rate(disk.written_bytes_per_sec)}</span>
+                </li>
+              ))}
+              {netRates.map((net) => (
+                <li key={`net-${net.name}`} className="flex flex-wrap justify-between gap-2 rounded-xl border border-[#232b4a] px-4 py-3 text-sm">
+                  <span>{net.name} · {net.level ?? 'unknown'}</span>
+                  <span className="text-[#9aa5c7]">rx {rate(net.rx_bytes_per_sec)} · tx {rate(net.tx_bytes_per_sec)}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+
         {mega?.alerts ? (
           <section className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
             <h2 className="text-sm font-medium tracking-[0.18em] text-[#7c5cff] uppercase">Alerts</h2>
@@ -92,21 +297,24 @@ export default function Index({ mega }: { mega?: Mega }) {
             )}
           </section>
         ) : null}
+
         {mega?.history ? (
           <section className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5">
             <h2 className="text-sm font-medium tracking-[0.18em] text-[#7c5cff] uppercase">History</h2>
             <div className="mt-3 space-y-1 text-sm text-[#c6cdea]">
               <p>{mega.history.samples ?? 0} samples over {mega.history.span_secs ?? 0}s · worst overall {mega.history.worst_overall ?? 'unknown'} · {mega.history.warn_or_worse_samples ?? 0} warn-or-worse</p>
-              <p>CPU average {mega.history.cpu_average_percent != null ? `${mega.history.cpu_average_percent.toFixed(1)}%` : '—'} · max {mega.history.cpu_max_percent != null ? `${mega.history.cpu_max_percent.toFixed(1)}%` : '—'}</p>
-              <p>Memory average {mega.history.memory_average_percent != null ? `${mega.history.memory_average_percent.toFixed(1)}%` : '—'} · max {mega.history.memory_max_percent != null ? `${mega.history.memory_max_percent.toFixed(1)}%` : '—'}</p>
+              <p>CPU average {percent(mega.history.cpu_average_percent)} · max {percent(mega.history.cpu_max_percent)}</p>
+              <p>Memory average {percent(mega.history.memory_average_percent)} · max {percent(mega.history.memory_max_percent)}</p>
               {mega.sparkline?.cpu ? <p className="font-mono text-base tracking-widest">CPU {mega.sparkline.cpu}</p> : null}
               {mega.sparkline?.memory ? <p className="font-mono text-base tracking-widest">MEM {mega.sparkline.memory}</p> : null}
             </div>
           </section>
         ) : null}
+
         {mega?.digest ? (
           <p className="mt-6 rounded-2xl border border-[#232b4a] bg-[#141a2e] p-5 text-sm text-[#c6cdea]">{mega.digest}</p>
         ) : null}
+
         {mega?.software?.room_rows?.length ? (
           <ul className="mt-6 space-y-2">
             {mega.software.room_rows.map((r) => (

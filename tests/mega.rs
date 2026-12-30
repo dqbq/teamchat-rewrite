@@ -1,0 +1,35 @@
+//! Mega dashboard gate tests (rewrite-lab).
+//!
+//! Hardware/system metrics are the owner's alone, so the mega API
+//! must refuse before reading anything when no owner proof is
+//! presented, and the session exchange must mint nothing without
+//! the owner token. The page shell itself renders for anyone but
+//! carries no metrics (covered in tests/rooms.rs); the numbers
+//! arrive only through this gated endpoint after unlock.
+
+use laravel::testing::prelude::*;
+
+#[laravel::test]
+async fn mega_numbers_are_refused_without_owner_proof(app: Application) {
+    app.get("/api/owner/mega")
+        .await
+        .assert_forbidden()
+        .assert_json(json!({ "error": "owner proof required" }));
+}
+
+#[laravel::test]
+async fn owner_session_mints_nothing_without_the_token(app: Application) {
+    app.post("/api/owner/session")
+        .await
+        .assert_forbidden()
+        .assert_json(json!({ "error": "owner proof required" }));
+}
+
+#[laravel::test]
+async fn mega_page_shell_renders_while_numbers_stay_gated(app: Application) {
+    // Shell first, numbers never: the page is reachable so the
+    // owner can unlock, but the payload endpoint stays shut
+    // until proof is presented.
+    app.get("/mega").await.assert_ok();
+    app.get("/api/owner/mega").await.assert_forbidden();
+}
