@@ -3,13 +3,14 @@
 //! so this endpoint requires owner proof (token or active session)
 //! before any /proc file is read — same gate as legacy import.
 //! Software layer tallies rooms/agents/tasks from the seeded
-//! roster; CI state joins in a later slice.
+//! roster, with exact-SHA CI state from the deploy stamp.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
+use crate::domain::ci;
 use crate::domain::hardware;
 use crate::domain::io;
 use crate::domain::owner::token_proves_owner;
@@ -86,6 +87,7 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
         .collect();
 
     let sw = software::summary();
+    let ci_state = ci::from_env();
     let sw_health = match software::health(&sw) {
         software::SoftwareHealth::Ok => "ok",
         software::SoftwareHealth::Warn => "warn",
@@ -131,6 +133,12 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 "tasks_other": sw.tasks_other,
                 "health": sw_health,
                 "line_gate": software::LINE_GATE,
+                "ci": {
+                    "label": ci_state.label(),
+                    "green": ci_state.is_green(),
+                    "sha": ci_state.sha,
+                    "run_id": ci_state.run_id,
+                },
                 "room_rows": room_rows,
             },
         })),
