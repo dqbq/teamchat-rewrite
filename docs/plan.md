@@ -12,3 +12,7 @@ Official Laravel Rust skeleton, SQLite, rooms/messages, owner token guard, premi
 
 ## v0.0.3 (next discussion)
 Agents+tasks, reply threading, old DB import, owner session.
+
+## Owner rules (2026-12-30)
+- Minimum 10,000 lines pushed before calling it a next version upgrade.
+- Every release must include a binary.
