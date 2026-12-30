@@ -5763,6 +5763,204 @@ mod day_of_year_tests {
     }
 }
 
+/// UTC hours of week for the posted-at split, 000 first
+/// (Monday 00:00), 167 last (Sunday 23:00), unknown
+/// after: which weekly hours create cold pressure.
+pub const HOURS_OF_WEEK: [&str; 169] = ["000", "001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014", "015", "016", "017", "018", "019", "020", "021", "022", "023", "024", "025", "026", "027", "028", "029", "030", "031", "032", "033", "034", "035", "036", "037", "038", "039", "040", "041", "042", "043", "044", "045", "046", "047", "048", "049", "050", "051", "052", "053", "054", "055", "056", "057", "058", "059", "060", "061", "062", "063", "064", "065", "066", "067", "068", "069", "070", "071", "072", "073", "074", "075", "076", "077", "078", "079", "080", "081", "082", "083", "084", "085", "086", "087", "088", "089", "090", "091", "092", "093", "094", "095", "096", "097", "098", "099", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "128", "129", "130", "131", "132", "133", "134", "135", "136", "137", "138", "139", "140", "141", "142", "143", "144", "145", "146", "147", "148", "149", "150", "151", "152", "153", "154", "155", "156", "157", "158", "159", "160", "161", "162", "163", "164", "165", "166", "167", "unknown"];
+
+/// Hour-of-week index for a posted-at timestamp (UTC),
+/// 0 for Monday 00:00. Derived from weekday() so the
+/// splits never disagree. Unknown age lands in its own
+/// bucket and stays protected.
+pub fn hour_of_week(posted_at_secs: Option<i64>) -> usize {
+    let Some(secs) = posted_at_secs else {
+        return 168;
+    };
+    let hour = (secs.rem_euclid(SECS_PER_DAY) / 3600) as usize;
+    weekday(posted_at_secs) * 24 + hour
+}
+
+/// One UTC hour-of-week's rows split by current fate,
+/// protected share named, mirroring the day-of-year split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HourOfWeekRow {
+    pub hour: &'static str,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl HourOfWeekRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 {
+            0
+        } else {
+            self.cold() * 1000 / self.total()
+        }
+    }
+}
+
+/// The store split by UTC hour of week under the live
+/// policy. Fixed 000-first order, unknown always last.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoursOfWeek {
+    pub rows: Vec<HourOfWeekRow>,
+}
+
+impl HoursOfWeek {
+    pub fn total(&self) -> usize {
+        self.rows.iter().map(HourOfWeekRow::total).sum()
+    }
+
+    pub fn cold(&self) -> usize {
+        self.rows.iter().map(HourOfWeekRow::cold).sum()
+    }
+
+    pub fn protected(&self) -> usize {
+        self.rows.iter().map(|r| r.protected).sum()
+    }
+
+    /// Hour with most cold rows; ties keep the earliest.
+    pub fn coldest_hour(&self) -> Option<&HourOfWeekRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&HourOfWeekRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention hours-of-week: store is empty".to_string();
+        }
+        let coldest = self
+            .coldest_hour()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.hour, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention hours-of-week: {} messages by UTC hour of week, {} protected, {} cold{}",
+            self.total(),
+            self.protected(),
+            self.cold(),
+            coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC hour of week and current
+/// fate. Pure, fixed 000-first order with unknown last,
+/// deletes nothing.
+pub fn hours_of_week(rows: &[LiveRow], policy: Policy, now_secs: i64) -> HoursOfWeek {
+    let mut out: Vec<HourOfWeekRow> = HOURS_OF_WEEK
+        .iter()
+        .map(|hour| HourOfWeekRow {
+            hour,
+            keep: 0,
+            archive: 0,
+            purge_candidates: 0,
+            protected: 0,
+        })
+        .collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = hour_of_week(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(
+            reason,
+            Reason::OwnerAuthored
+                | Reason::Pinned
+                | Reason::HasReplies
+                | Reason::AgeUnknown
+        ) {
+            out[index].protected += 1;
+        }
+    }
+    HoursOfWeek { rows: out }
+}
+
+#[cfg(test)]
+mod hour_of_week_tests {
+    use super::*;
+
+    // 2024-01-01 00:00:00 UTC was a Monday.
+    const MONDAY: i64 = 1_704_067_200;
+    const NOW: i64 = MONDAY + 800 * SECS_PER_DAY;
+
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow {
+            id,
+            room: "rewrite-lab".to_string(),
+            agent_name: agent.to_string(),
+            pinned: false,
+            reply_count: 0,
+            posted_at_secs,
+        }
+    }
+
+    #[test]
+    fn hours_of_week_split_by_utc_hour_and_fate() {
+        assert_eq!(hour_of_week(Some(MONDAY)), 0);
+        // Sunday 23:00 is the last weekly hour, 167.
+        assert_eq!(hour_of_week(Some(MONDAY + 6 * SECS_PER_DAY + 23 * 3600)), 167);
+        assert_eq!(hour_of_week(None), 168);
+        let rows = [
+            row(1, "you", Some(MONDAY)),
+            row(2, "brainGAS-api", Some(MONDAY + 3600)),
+            row(3, "brainGAS-qa", Some(MONDAY + 3600)),
+            row(4, "brainGAS-db", None),
+        ];
+        let judged = hours_of_week(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows.len(), 169);
+        assert_eq!(judged.rows[0].hour, "000");
+        assert_eq!(judged.rows[0].protected, 1);
+        assert_eq!(judged.rows[1].hour, "001");
+        assert_eq!(judged.rows[1].purge_candidates, 2);
+        assert_eq!(judged.rows[1].cold_permille(), 1000);
+        assert_eq!(judged.rows[168].hour, "unknown");
+        assert_eq!(judged.rows[168].keep, 1);
+        assert_eq!(judged.coldest_hour().map(|r| r.hour), Some("001"));
+        assert!(judged
+            .summary_line()
+            .contains("4 messages by UTC hour of week"));
+    }
+
+    #[test]
+    fn empty_store_hours_of_week_are_honest_zeroes() {
+        let judged = hours_of_week(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 169);
+        assert_eq!(judged.rows[168].hour, "unknown");
+        assert!(judged.coldest_hour().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;

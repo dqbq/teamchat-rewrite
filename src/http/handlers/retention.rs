@@ -1620,3 +1620,55 @@ pub async fn days_of_year(request: Request) -> laravel::Result<(StatusCode, Json
         })),
     ))
 }
+
+/// Judge the store split by UTC hour of week under the
+/// live policy: which weekly hours create cold pressure,
+/// protected share per hour. Owner-only, counts only,
+/// deletes nothing.
+pub async fn hours_of_week(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "owner proof required" })),
+        ));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::hours_of_week(&rows, policy, now);
+    let hour_rows: Vec<Value> = judged
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "hour": row.hour,
+                "total": row.total(),
+                "keep": row.keep,
+                "archive": row.archive,
+                "purge_candidates": row.purge_candidates,
+                "protected": row.protected,
+                "cold": row.cold(),
+                "cold_permille": row.cold_permille(),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "source": "live_message_store",
+            "deletes_nothing": true,
+            "policy": {
+                "hot_days": policy.hot_days,
+                "archive_days": policy.archive_days,
+            },
+            "hours_of_week": {
+                "total": judged.total(),
+                "protected": judged.protected(),
+                "cold": judged.cold(),
+                "coldest_hour": judged.coldest_hour().map(|r| r.hour),
+                "rows": hour_rows,
+                "summary": judged.summary_line(),
+            },
+        })),
+    ))
+}

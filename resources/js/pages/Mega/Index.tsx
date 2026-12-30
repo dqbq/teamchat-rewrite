@@ -366,6 +366,17 @@ type RetentionDaysOfYear = {
   };
 };
 
+type RetentionHoursOfWeek = {
+  hours_of_week?: {
+    total?: number;
+    protected?: number;
+    cold?: number;
+    coldest_hour?: string | null;
+    rows?: { hour: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -501,6 +512,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [windowsBusy, setWindowsBusy] = useState(false);
   const [daysOfYear, setDaysOfYear] = useState<RetentionDaysOfYear | null>(null);
   const [daysOfYearBusy, setDaysOfYearBusy] = useState(false);
+  const [hoursOfWeek, setHoursOfWeek] = useState<RetentionHoursOfWeek | null>(null);
+  const [hoursOfWeekBusy, setHoursOfWeekBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -541,6 +554,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setWeeksOfYear(null);
         setWindows(null);
         setDaysOfYear(null);
+        setHoursOfWeek(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -979,6 +993,19 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.days_of_year?.summary ?? 'Retention days-of-year judged. Nothing deleted.');
   }
 
+  async function hoursOfWeekRetention() {
+    if (!session || hoursOfWeekBusy) return;
+    setHoursOfWeekBusy(true);
+    const result = await postOwnerJson<RetentionHoursOfWeek>('/api/owner/retention/hours-of-week', session, {});
+    setHoursOfWeekBusy(false);
+    if (!result.ok) {
+      setStatus(result.error);
+      return;
+    }
+    setHoursOfWeek(result.data);
+    setStatus(result.data.hours_of_week?.summary ?? 'Retention hours-of-week judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -1011,6 +1038,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setWeeksOfYear(null);
         setWindows(null);
         setDaysOfYear(null);
+        setHoursOfWeek(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -1785,6 +1813,27 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {daysOfYear.days_of_year.rows.filter((r) => r.total > 0).map((r) => (
                       <li key={r.day}>{r.day} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              className="mt-4 flex flex-wrap items-center gap-3"
+              onSubmit={(event) => { event.preventDefault(); void hoursOfWeekRetention(); }}
+            >
+              <button type="submit" disabled={hoursOfWeekBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {hoursOfWeekBusy ? 'Judging…' : 'By hour-of-week'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC weekly hours create cold pressure. Counts only — deletes nothing.</span>
+            </form>
+            {hoursOfWeek?.hours_of_week ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{hoursOfWeek.hours_of_week.summary ?? 'Hours-of-week judged.'}</p>
+                {hoursOfWeek.hours_of_week.rows?.some((r) => r.total > 0) ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {hoursOfWeek.hours_of_week.rows.filter((r) => r.total > 0).map((r) => (
+                      <li key={r.hour}>{r.hour} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
