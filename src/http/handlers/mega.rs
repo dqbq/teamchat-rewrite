@@ -30,6 +30,27 @@ static LAST_CPU_SAMPLE: Mutex<Option<(hardware::CpuTicks, Instant)>> = Mutex::ne
 static LAST_IO_SAMPLE: Mutex<Option<(Vec<io::DiskStats>, Vec<io::NetStats>, Instant)>> =
     Mutex::new(None);
 
+/// Last memory-used percent, held between owner reads so the
+/// trend is a real two-sample delta, never a guess.
+static LAST_MEMORY_SAMPLE: Mutex<Option<(f64, Instant)>> = Mutex::new(None);
+
+fn memory_trend_two_sample(
+    current_used_percent: Option<f64>,
+) -> (thresholds::Trend, Option<f64>, Option<u64>) {
+    let Ok(mut held) = LAST_MEMORY_SAMPLE.lock() else {
+        return (thresholds::Trend::Unknown, None, None);
+    };
+    let (earlier, age) = match *held {
+        Some((percent, at)) => (Some(percent), Some(at.elapsed().as_secs())),
+        None => (None, None),
+    };
+    if let Some(percent) = current_used_percent {
+        *held = Some((percent, Instant::now()));
+    }
+    let (trend, delta) = thresholds::memory_trend(earlier, current_used_percent, age);
+    (trend, delta, age)
+}
+
 fn io_rates_two_sample(
     disks_now: &[io::DiskStats],
     nets_now: &[io::NetStats],
@@ -155,6 +176,18 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
         cpus,
         io_errors,
     );
+    let (memory_trend, memory_trend_delta_pp, memory_sample_age_secs) =
+        memory_trend_two_sample(memory.map(|m| m.used_percent()));
+    let disk_rate_level = thresholds::worst_level(
+        disk_rates
+            .iter()
+            .map(|r| thresholds::disk_rate_level(r.read_bytes_per_sec, r.written_bytes_per_sec)),
+    );
+    let net_rate_level = thresholds::worst_level(
+        net_rates
+            .iter()
+            .map(|r| thresholds::net_rate_level(r.rx_bytes_per_sec, r.tx_bytes_per_sec)),
+    );
     let gate = software::stamped_gate_progress();
     let sw = software::summary();
     let ci_state = ci::from_env();
@@ -192,12 +225,23 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                     "name": r.name,
                     "read_bytes_per_sec": r.read_bytes_per_sec,
                     "written_bytes_per_sec": r.written_bytes_per_sec,
+                    "level": thresholds::disk_rate_level(
+                        r.read_bytes_per_sec,
+                        r.written_bytes_per_sec,
+                    ).label(),
                 })).collect::<Vec<_>>(),
                 "net_rates": net_rates.iter().map(|r| json!({
                     "name": r.name,
                     "rx_bytes_per_sec": r.rx_bytes_per_sec,
                     "tx_bytes_per_sec": r.tx_bytes_per_sec,
+                    "level": thresholds::net_rate_level(
+                        r.rx_bytes_per_sec,
+                        r.tx_bytes_per_sec,
+                    ).label(),
                 })).collect::<Vec<_>>(),
+                "memory_trend": memory_trend.label(),
+                "memory_trend_delta_pp": memory_trend_delta_pp,
+                "memory_sample_age_secs": memory_sample_age_secs,
                 "thresholds": {
                     "cpu": levels.cpu.label(),
                     "memory": levels.memory.label(),
@@ -205,6 +249,8 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                     "procs": levels.procs.label(),
                     "io_errors": levels.io_errors.label(),
                     "io_error_total": io_errors,
+                    "disk_rate": disk_rate_level.label(),
+                    "net_rate": net_rate_level.label(),
                     "overall": levels.overall().label(),
                 },
             },

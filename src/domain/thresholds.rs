@@ -117,6 +117,110 @@ pub fn io_error_level(total_errors: u64) -> Level {
     }
 }
 
+/// Throughput thresholds for the two-sample disk/net rates.
+/// Sustained traffic near a gigabit link (125 MB/s) or a SATA
+/// disk's ceiling means the device, not the workload, is the
+/// bottleneck; warn well before that so the owner sees it coming.
+pub const DISK_RATE_WARN_BPS: f64 = 100_000_000.0;
+pub const DISK_RATE_CRITICAL_BPS: f64 = 400_000_000.0;
+pub const NET_RATE_WARN_BPS: f64 = 50_000_000.0;
+pub const NET_RATE_CRITICAL_BPS: f64 = 110_000_000.0;
+
+fn rate_level(bytes_per_sec: Option<f64>, warn: f64, critical: f64) -> Level {
+    match bytes_per_sec {
+        Some(v) if v.is_finite() && v >= 0.0 => {
+            if v >= critical {
+                Level::Critical
+            } else if v >= warn {
+                Level::Warn
+            } else {
+                Level::Ok
+            }
+        }
+        // No honest rate (first read, stale, counter reset) is
+        // Unknown, never a fabricated calm Ok.
+        _ => Level::Unknown,
+    }
+}
+
+/// Worst of a device's two directions; one unknown direction
+/// keeps the device from reading Ok.
+pub fn disk_rate_level(read_bps: Option<f64>, written_bps: Option<f64>) -> Level {
+    rate_level(read_bps, DISK_RATE_WARN_BPS, DISK_RATE_CRITICAL_BPS)
+        .worst(rate_level(
+            written_bps,
+            DISK_RATE_WARN_BPS,
+            DISK_RATE_CRITICAL_BPS,
+        ))
+}
+
+pub fn net_rate_level(rx_bps: Option<f64>, tx_bps: Option<f64>) -> Level {
+    rate_level(rx_bps, NET_RATE_WARN_BPS, NET_RATE_CRITICAL_BPS)
+        .worst(rate_level(tx_bps, NET_RATE_WARN_BPS, NET_RATE_CRITICAL_BPS))
+}
+
+/// Rollup over every device of one kind. No devices at all is
+/// Unknown — an empty list must not paint the dashboard green.
+pub fn worst_level(levels: impl IntoIterator<Item = Level>) -> Level {
+    let mut iter = levels.into_iter();
+    match iter.next() {
+        None => Level::Unknown,
+        Some(first) => iter.fold(first, Level::worst),
+    }
+}
+
+/// Memory direction between two owner reads. Same honesty rule
+/// as every two-sample metric here: first read, same-second
+/// read, stale sample (>600s) or an invalid percent is Unknown
+/// with no delta — never a fabricated "stable".
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Trend {
+    Rising,
+    Falling,
+    Stable,
+    Unknown,
+}
+
+impl Trend {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Trend::Rising => "rising",
+            Trend::Falling => "falling",
+            Trend::Stable => "stable",
+            Trend::Unknown => "unknown",
+        }
+    }
+}
+
+/// Percentage-point movement below this between reads is noise
+/// (page cache breathing), not a trend worth naming.
+pub const MEMORY_TREND_STABLE_PP: f64 = 0.5;
+
+pub fn memory_trend(
+    earlier_used_percent: Option<f64>,
+    current_used_percent: Option<f64>,
+    age_secs: Option<u64>,
+) -> (Trend, Option<f64>) {
+    let valid = |v: Option<f64>| match v {
+        Some(p) if p.is_finite() && (0.0..=100.0).contains(&p) => Some(p),
+        _ => None,
+    };
+    match (valid(earlier_used_percent), valid(current_used_percent), age_secs) {
+        (Some(earlier), Some(current), Some(age)) if age > 0 && age <= 600 => {
+            let delta = current - earlier;
+            let trend = if delta >= MEMORY_TREND_STABLE_PP {
+                Trend::Rising
+            } else if delta <= -MEMORY_TREND_STABLE_PP {
+                Trend::Falling
+            } else {
+                Trend::Stable
+            };
+            (trend, Some(delta))
+        }
+        _ => (Trend::Unknown, None),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct HardwareLevels {
     pub cpu: Level,
@@ -198,6 +302,55 @@ mod tests {
         assert_eq!(io_error_level(1), Level::Warn);
         assert_eq!(io_error_level(999), Level::Warn);
         assert_eq!(io_error_level(1_000), Level::Critical);
+    }
+
+    #[test]
+    fn rate_levels_warn_then_critical_unknown_stays_unknown() {
+        assert_eq!(disk_rate_level(Some(0.0), Some(1.0)), Level::Ok);
+        assert_eq!(
+            disk_rate_level(Some(DISK_RATE_WARN_BPS), Some(0.0)),
+            Level::Warn
+        );
+        assert_eq!(
+            disk_rate_level(Some(0.0), Some(DISK_RATE_CRITICAL_BPS)),
+            Level::Critical
+        );
+        assert_eq!(disk_rate_level(None, None), Level::Unknown);
+        assert_eq!(disk_rate_level(Some(0.0), None), Level::Unknown);
+        assert_eq!(net_rate_level(Some(f64::NAN), Some(0.0)), Level::Unknown);
+        assert_eq!(net_rate_level(Some(-1.0), Some(0.0)), Level::Unknown);
+        assert_eq!(
+            net_rate_level(Some(NET_RATE_CRITICAL_BPS), None),
+            Level::Critical
+        );
+        assert_eq!(worst_level([]), Level::Unknown);
+        assert_eq!(
+            worst_level([Level::Ok, Level::Warn, Level::Unknown]),
+            Level::Warn
+        );
+    }
+
+    #[test]
+    fn memory_trend_needs_two_honest_samples() {
+        assert_eq!(memory_trend(None, Some(50.0), None), (Trend::Unknown, None));
+        assert_eq!(
+            memory_trend(Some(50.0), Some(60.0), Some(0)),
+            (Trend::Unknown, None)
+        );
+        assert_eq!(
+            memory_trend(Some(50.0), Some(60.0), Some(601)),
+            (Trend::Unknown, None)
+        );
+        assert_eq!(
+            memory_trend(Some(f64::NAN), Some(60.0), Some(60)),
+            (Trend::Unknown, None)
+        );
+        let (trend, delta) = memory_trend(Some(50.0), Some(52.0), Some(60));
+        assert_eq!(trend, Trend::Rising);
+        assert_eq!(delta, Some(2.0));
+        assert_eq!(memory_trend(Some(52.0), Some(50.0), Some(60)).0, Trend::Falling);
+        assert_eq!(memory_trend(Some(50.0), Some(50.4), Some(60)).0, Trend::Stable);
+        assert_eq!(Trend::Rising.label(), "rising");
     }
 
     #[test]
