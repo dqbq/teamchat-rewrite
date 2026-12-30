@@ -34,6 +34,26 @@ static LAST_IO_SAMPLE: Mutex<Option<(Vec<io::DiskStats>, Vec<io::NetStats>, Inst
 /// trend is a real two-sample delta, never a guess.
 static LAST_MEMORY_SAMPLE: Mutex<Option<(f64, Instant)>> = Mutex::new(None);
 
+/// Last CPU-busy percent, same two-sample trend rule.
+static LAST_CPU_BUSY_SAMPLE: Mutex<Option<(f64, Instant)>> = Mutex::new(None);
+
+fn cpu_trend_two_sample(
+    current_busy_percent: Option<f64>,
+) -> (thresholds::Trend, Option<f64>, Option<u64>) {
+    let Ok(mut held) = LAST_CPU_BUSY_SAMPLE.lock() else {
+        return (thresholds::Trend::Unknown, None, None);
+    };
+    let (earlier, age) = match *held {
+        Some((percent, at)) => (Some(percent), Some(at.elapsed().as_secs())),
+        None => (None, None),
+    };
+    if let Some(percent) = current_busy_percent {
+        *held = Some((percent, Instant::now()));
+    }
+    let (trend, delta) = thresholds::percent_trend(earlier, current_busy_percent, age);
+    (trend, delta, age)
+}
+
 fn memory_trend_two_sample(
     current_used_percent: Option<f64>,
 ) -> (thresholds::Trend, Option<f64>, Option<u64>) {
@@ -178,6 +198,8 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
     );
     let (memory_trend, memory_trend_delta_pp, memory_sample_age_secs) =
         memory_trend_two_sample(memory.map(|m| m.used_percent()));
+    let (cpu_trend, cpu_trend_delta_pp, cpu_trend_sample_age_secs) =
+        cpu_trend_two_sample(cpu_busy_percent);
     let disk_rate_level = thresholds::worst_level(
         disk_rates
             .iter()
@@ -242,6 +264,9 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                 "memory_trend": memory_trend.label(),
                 "memory_trend_delta_pp": memory_trend_delta_pp,
                 "memory_sample_age_secs": memory_sample_age_secs,
+                "cpu_trend": cpu_trend.label(),
+                "cpu_trend_delta_pp": cpu_trend_delta_pp,
+                "cpu_trend_sample_age_secs": cpu_trend_sample_age_secs,
                 "thresholds": {
                     "cpu": levels.cpu.label(),
                     "memory": levels.memory.label(),
@@ -251,7 +276,13 @@ pub async fn index(request: Request) -> laravel::Result<(StatusCode, Json<Value>
                     "io_error_total": io_errors,
                     "disk_rate": disk_rate_level.label(),
                     "net_rate": net_rate_level.label(),
-                    "overall": levels.overall().label(),
+                    "overall": thresholds::mega_overall(
+                        &levels,
+                        disk_rate_level,
+                        net_rate_level,
+                        cpu_trend,
+                        memory_trend,
+                    ).label(),
                 },
             },
             "system": {

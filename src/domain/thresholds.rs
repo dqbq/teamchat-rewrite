@@ -196,16 +196,18 @@ impl Trend {
 /// (page cache breathing), not a trend worth naming.
 pub const MEMORY_TREND_STABLE_PP: f64 = 0.5;
 
-pub fn memory_trend(
-    earlier_used_percent: Option<f64>,
-    current_used_percent: Option<f64>,
+/// Same two-sample rule for any percent metric (CPU busy,
+/// memory used): direction only from two honest samples.
+pub fn percent_trend(
+    earlier_percent: Option<f64>,
+    current_percent: Option<f64>,
     age_secs: Option<u64>,
 ) -> (Trend, Option<f64>) {
     let valid = |v: Option<f64>| match v {
         Some(p) if p.is_finite() && (0.0..=100.0).contains(&p) => Some(p),
         _ => None,
     };
-    match (valid(earlier_used_percent), valid(current_used_percent), age_secs) {
+    match (valid(earlier_percent), valid(current_percent), age_secs) {
         (Some(earlier), Some(current), Some(age)) if age > 0 && age <= 600 => {
             let delta = current - earlier;
             let trend = if delta >= MEMORY_TREND_STABLE_PP {
@@ -219,6 +221,46 @@ pub fn memory_trend(
         }
         _ => (Trend::Unknown, None),
     }
+}
+
+pub fn memory_trend(
+    earlier_used_percent: Option<f64>,
+    current_used_percent: Option<f64>,
+    age_secs: Option<u64>,
+) -> (Trend, Option<f64>) {
+    percent_trend(earlier_used_percent, current_used_percent, age_secs)
+}
+
+/// A rising percent escalates one step: ok becomes an early
+/// warn, warn becomes critical — the owner sees where it is
+/// heading, not only where it is. Falling/stable never
+/// de-escalate (current level already says the present), and
+/// an unknown trend keeps an ok reading from claiming calm.
+pub fn escalate_for_trend(level: Level, trend: Trend) -> Level {
+    match (level, trend) {
+        (Level::Ok, Trend::Rising) => Level::Warn,
+        (Level::Warn, Trend::Rising) => Level::Critical,
+        (Level::Ok, Trend::Unknown) => Level::Unknown,
+        _ => level,
+    }
+}
+
+/// The one dashboard verdict: hardware levels, disk/net rate
+/// levels and trend-escalated CPU/memory all folded together,
+/// so no judged metric can hide under a green overall.
+pub fn mega_overall(
+    levels: &HardwareLevels,
+    disk_rate: Level,
+    net_rate: Level,
+    cpu_trend: Trend,
+    memory_trend_value: Trend,
+) -> Level {
+    levels
+        .overall()
+        .worst(disk_rate)
+        .worst(net_rate)
+        .worst(escalate_for_trend(levels.cpu, cpu_trend))
+        .worst(escalate_for_trend(levels.memory, memory_trend_value))
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -351,6 +393,43 @@ mod tests {
         assert_eq!(memory_trend(Some(52.0), Some(50.0), Some(60)).0, Trend::Falling);
         assert_eq!(memory_trend(Some(50.0), Some(50.4), Some(60)).0, Trend::Stable);
         assert_eq!(Trend::Rising.label(), "rising");
+    }
+
+    #[test]
+    fn trend_escalates_and_mega_overall_covers_rates() {
+        assert_eq!(escalate_for_trend(Level::Ok, Trend::Rising), Level::Warn);
+        assert_eq!(
+            escalate_for_trend(Level::Warn, Trend::Rising),
+            Level::Critical
+        );
+        assert_eq!(
+            escalate_for_trend(Level::Critical, Trend::Rising),
+            Level::Critical
+        );
+        assert_eq!(escalate_for_trend(Level::Warn, Trend::Falling), Level::Warn);
+        assert_eq!(escalate_for_trend(Level::Ok, Trend::Stable), Level::Ok);
+        assert_eq!(
+            escalate_for_trend(Level::Ok, Trend::Unknown),
+            Level::Unknown
+        );
+        assert_eq!(
+            percent_trend(Some(40.0), Some(55.0), Some(30)),
+            (Trend::Rising, Some(15.0))
+        );
+        let calm = judge(Some(10.0), Some(50.0), Some(0.5), Some(1), 4, 0);
+        // A critical disk rate can no longer hide under ok.
+        assert_eq!(
+            mega_overall(&calm, Level::Critical, Level::Ok, Trend::Stable, Trend::Stable),
+            Level::Critical
+        );
+        assert_eq!(
+            mega_overall(&calm, Level::Ok, Level::Ok, Trend::Rising, Trend::Stable),
+            Level::Warn
+        );
+        assert_eq!(
+            mega_overall(&calm, Level::Ok, Level::Ok, Trend::Stable, Trend::Stable),
+            Level::Ok
+        );
     }
 
     #[test]
