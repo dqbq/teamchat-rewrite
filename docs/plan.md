@@ -16,3 +16,8 @@ Agents+tasks, reply threading, old DB import, owner session.
 ## Owner rules (2026-12-30)
 - Minimum 10,000 lines pushed before calling it a next version upgrade.
 - Every release must include a binary.
+
+## Slice 2026-12-30 11:07 (brainGAS, 20 personas)
+Chat screen /rooms/{room}, agents+tasks pages and API, roster/chat/
+legacy-import/session domain rules with tests. Still under the
+10,000-line gate: no version upgrade claim, no release.

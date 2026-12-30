@@ -15,3 +15,7 @@ pub mod rate_limit;
 pub mod room;
 pub mod search;
 pub mod task;
+pub mod chat;
+pub mod legacy_import;
+pub mod roster;
+pub mod session;
