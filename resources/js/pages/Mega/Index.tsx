@@ -467,6 +467,15 @@ type RetentionFortyFiveMinutesOfDay = {
   };
 };
 
+type RetentionFiftyMinutesOfDay = {
+  fifty_minutes_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_fifty_minute?: string | null;
+    rows?: { fifty_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -624,6 +633,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [fortyFiveMinutesOfDay, setFortyFiveMinutesOfDay] = useState<RetentionFortyFiveMinutesOfDay | null>(null);
   const [fortyMinutesOfDayBusy, setFortyMinutesOfDayBusy] = useState(false);
   const [fortyFiveMinutesOfDayBusy, setFortyFiveMinutesOfDayBusy] = useState(false);
+  const [fiftyMinutesOfDay, setFiftyMinutesOfDay] = useState<RetentionFiftyMinutesOfDay | null>(null);
+  const [fiftyMinutesOfDayBusy, setFiftyMinutesOfDayBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -675,6 +686,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setThirtyMinutesOfDay(null);
         setFortyMinutesOfDay(null);
         setFortyFiveMinutesOfDay(null);
+        setFiftyMinutesOfDay(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -1226,6 +1238,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.forty_five_minutes_of_day?.summary ?? 'Retention forty-five-minutes-of-day judged. Nothing deleted.');
   }
 
+  async function fiftyMinutesOfDayRetention() {
+    if (!session || fiftyMinutesOfDayBusy) return;
+    setFiftyMinutesOfDayBusy(true);
+    const result = await postOwnerJson<RetentionFiftyMinutesOfDay>('/api/owner/retention/fifty-minutes-of-day', session, {});
+    setFiftyMinutesOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setFiftyMinutesOfDay(result.data);
+    setStatus(result.data.fifty_minutes_of_day?.summary ?? 'Retention fifty-minutes-of-day judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -1269,6 +1291,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setThirtyMinutesOfDay(null);
         setFortyMinutesOfDay(null);
         setFortyFiveMinutesOfDay(null);
+        setFiftyMinutesOfDay(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -2244,6 +2267,24 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {fortyFiveMinutesOfDay.forty_five_minutes_of_day.rows.map((r) => (
                       <li key={r.forty_five_minute}>{r.forty_five_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void fiftyMinutesOfDayRetention(); }}>
+              <button type="submit" disabled={fiftyMinutesOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {fiftyMinutesOfDayBusy ? 'Judging…' : 'By fifty-minute-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily fifty-minutes create cold pressure (final bucket partial, 23:20-23:59). Counts only — deletes nothing.</span>
+            </form>
+            {fiftyMinutesOfDay?.fifty_minutes_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{fiftyMinutesOfDay.fifty_minutes_of_day.summary ?? 'Fifty-minutes-of-day judged.'}</p>
+                {fiftyMinutesOfDay.fifty_minutes_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {fiftyMinutesOfDay.fifty_minutes_of_day.rows.map((r) => (
+                      <li key={r.fifty_minute}>{r.fifty_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
