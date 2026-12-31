@@ -521,6 +521,15 @@ type RetentionEightyMinutesOfDay = {
   };
 };
 
+type RetentionEightyFiveMinutesOfDay = {
+  eighty_five_minutes_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_eighty_five_minute?: string | null;
+    rows?: { eighty_five_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -690,6 +699,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [seventyFiveMinutesOfDayBusy, setSeventyFiveMinutesOfDayBusy] = useState(false);
   const [eightyMinutesOfDay, setEightyMinutesOfDay] = useState<RetentionEightyMinutesOfDay | null>(null);
   const [eightyMinutesOfDayBusy, setEightyMinutesOfDayBusy] = useState(false);
+  const [eightyFiveMinutesOfDay, setEightyFiveMinutesOfDay] = useState<RetentionEightyFiveMinutesOfDay | null>(null);
+  const [eightyFiveMinutesOfDayBusy, setEightyFiveMinutesOfDayBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -1354,6 +1365,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     if (!result.ok) { setStatus(result.error); return; }
     setEightyMinutesOfDay(result.data);
     setStatus(result.data.eighty_minutes_of_day?.summary ?? 'Retention eighty-minutes-of-day judged. Nothing deleted.');
+  }
+
+  async function eightyFiveMinutesOfDayRetention() {
+    if (!session || eightyFiveMinutesOfDayBusy) return;
+    setEightyFiveMinutesOfDayBusy(true);
+    const result = await postOwnerJson<RetentionEightyFiveMinutesOfDay>('/api/owner/retention/eighty-five-minutes-of-day', session, {});
+    setEightyFiveMinutesOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setEightyFiveMinutesOfDay(result.data);
+    setStatus(result.data.eighty_five_minutes_of_day?.summary ?? 'Retention eighty-five-minutes-of-day judged. Nothing deleted.');
   }
 
   function lock() {
@@ -2486,6 +2507,24 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {eightyMinutesOfDay.eighty_minutes_of_day.rows.map((r) => (
                       <li key={r.eighty_minute}>{r.eighty_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void eightyFiveMinutesOfDayRetention(); }}>
+              <button type="submit" disabled={eightyFiveMinutesOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {eightyFiveMinutesOfDayBusy ? 'Judging…' : 'By eighty-five-minute-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily eighty-five-minutes create cold pressure (85 does not divide 1440, final bucket partial 22:40-23:59). Counts only — deletes nothing.</span>
+            </form>
+            {eightyFiveMinutesOfDay?.eighty_five_minutes_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{eightyFiveMinutesOfDay.eighty_five_minutes_of_day.summary ?? 'Eighty-five-minutes-of-day judged.'}</p>
+                {eightyFiveMinutesOfDay.eighty_five_minutes_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {eightyFiveMinutesOfDay.eighty_five_minutes_of_day.rows.map((r) => (
+                      <li key={r.eighty_five_minute}>{r.eighty_five_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
