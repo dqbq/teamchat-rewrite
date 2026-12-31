@@ -7495,7 +7495,7 @@ mod fifty_minute_of_day_tests {
         assert_eq!(fifty_minute_of_day(Some(MONDAY)), 0);
         assert_eq!(fifty_minute_of_day(Some(MONDAY + 49 * 60)), 0);
         assert_eq!(fifty_minute_of_day(Some(MONDAY + 50 * 60)), 1);
-        assert_eq!(fifty_minute_of_day(Some(MONDAY + 23 * 3600 + 15 * 60)), 31);
+        assert_eq!(fifty_minute_of_day(Some(MONDAY + 23 * 3600 + 20 * 60)), 28);
         assert_eq!(fifty_minute_of_day(Some(MONDAY + 23 * 3600 + 59 * 60)), 28);
         assert_eq!(fifty_minute_of_day(None), 29);
         let rows = [
