@@ -548,6 +548,15 @@ type RetentionNinetyFiveMinutesOfDay = {
   };
 };
 
+type RetentionHundredMinutesOfDay = {
+  hundred_minutes_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_hundred_minute?: string | null;
+    rows?: { hundred_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -721,8 +730,10 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [eightyFiveMinutesOfDayBusy, setEightyFiveMinutesOfDayBusy] = useState(false);
   const [ninetyMinutesOfDay, setNinetyMinutesOfDay] = useState<RetentionNinetyMinutesOfDay | null>(null);
   const [ninetyFiveMinutesOfDay, setNinetyFiveMinutesOfDay] = useState<RetentionNinetyFiveMinutesOfDay | null>(null);
+  const [hundredMinutesOfDay, setHundredMinutesOfDay] = useState<RetentionHundredMinutesOfDay | null>(null);
   const [ninetyMinutesOfDayBusy, setNinetyMinutesOfDayBusy] = useState(false);
   const [ninetyFiveMinutesOfDayBusy, setNinetyFiveMinutesOfDayBusy] = useState(false);
+  const [hundredMinutesOfDayBusy, setHundredMinutesOfDayBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -1417,6 +1428,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     if (!result.ok) { setStatus(result.error); return; }
     setNinetyFiveMinutesOfDay(result.data);
     setStatus(result.data.ninety_five_minutes_of_day?.summary ?? 'Retention ninety-five-minutes-of-day judged. Nothing deleted.');
+  }
+
+  async function hundredMinutesOfDayRetention() {
+    if (!session || hundredMinutesOfDayBusy) return;
+    setHundredMinutesOfDayBusy(true);
+    const result = await postOwnerJson<RetentionHundredMinutesOfDay>('/api/owner/retention/hundred-minutes-of-day', session, {});
+    setHundredMinutesOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setHundredMinutesOfDay(result.data);
+    setStatus(result.data.hundred_minutes_of_day?.summary ?? 'Retention hundred-minutes-of-day judged. Nothing deleted.');
   }
 
   function lock() {
@@ -2603,6 +2624,24 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {ninetyFiveMinutesOfDay.ninety_five_minutes_of_day.rows.map((r) => (
                       <li key={r.ninety_five_minute}>{r.ninety_five_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void hundredMinutesOfDayRetention(); }}>
+              <button type="submit" disabled={hundredMinutesOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {hundredMinutesOfDayBusy ? 'Judging…' : 'By hundred-minute-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily hundred-minutes create cold pressure (100 does not divide 1440, 15 buckets, final partial 40m). Counts only — deletes nothing.</span>
+            </form>
+            {hundredMinutesOfDay?.hundred_minutes_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{hundredMinutesOfDay.hundred_minutes_of_day.summary ?? 'Hundred-minutes-of-day judged.'}</p>
+                {hundredMinutesOfDay.hundred_minutes_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {hundredMinutesOfDay.hundred_minutes_of_day.rows.map((r) => (
+                      <li key={r.hundred_minute}>{r.hundred_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
