@@ -24,6 +24,7 @@ const accents: Record<string, string> = {
 };
 
 type ExportFile = { filename: string; content: string };
+type Message = { id: number; agent: string; body: string; reply_to_id: number | null };
 
 export default function Show({ found, requested, room, topic, agents, tasks }: Props) {
   const accent = accents[room] ?? '#7c5cff';
@@ -31,10 +32,31 @@ export default function Show({ found, requested, room, topic, agents, tasks }: P
   const [token, setToken] = useState('');
   const [draft, setDraft] = useState('');
   const [status, setStatus] = useState('');
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [loaded, setLoaded] = useState(false);
+
+  async function loadMessages() {
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(room)}/messages`);
+      const data = (await res.json()) as { messages?: Message[] };
+      if (res.ok && Array.isArray(data.messages)) {
+        setMessages(data.messages);
+      }
+    } catch {
+      // Keep the last timeline; the next poll retries.
+    } finally {
+      setLoaded(true);
+    }
+  }
 
   useEffect(() => {
     setSession(readOwnerSession());
-  }, []);
+    if (!found) return;
+    loadMessages();
+    const timer = setInterval(loadMessages, 5000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [found, room]);
 
   async function unlock(event: React.FormEvent) {
     event.preventDefault();
@@ -99,6 +121,7 @@ export default function Show({ found, requested, room, topic, agents, tasks }: P
       }
       setDraft('');
       setStatus(`Posted as owner (#${data.id ?? '?'}).`);
+      loadMessages();
     } catch {
       setStatus('Posting request failed.');
     }
@@ -188,13 +211,42 @@ export default function Show({ found, requested, room, topic, agents, tasks }: P
             </section>
 
             <section aria-label="Messages" className="mt-8 flex-1">
-              <div className="rounded-2xl border border-dashed border-[#232b4a] p-6 text-[#9aa5c7]">
-                <p className="font-medium text-[#eef1ff]">No messages imported yet.</p>
-                <p className="mt-1 text-sm">
-                  History arrives with the old-database import. Owner orders
-                  come first, then every engineer answers under their own name.
-                </p>
-              </div>
+              <h2 className="text-sm font-medium tracking-wide text-[#9aa5c7] uppercase">
+                Messages{messages.length ? ` (${messages.length})` : ''}
+              </h2>
+              {!loaded ? (
+                <p className="mt-3 text-sm text-[#9aa5c7]">Loading messages…</p>
+              ) : messages.length === 0 ? (
+                <div className="mt-3 rounded-2xl border border-dashed border-[#232b4a] p-6 text-[#9aa5c7]">
+                  <p className="font-medium text-[#eef1ff]">No messages in this room yet.</p>
+                  <p className="mt-1 text-sm">
+                    Unlock posting below and send the first one — @brainGAS
+                    orders are answered first.
+                  </p>
+                </div>
+              ) : (
+                <ol className="mt-3 space-y-3">
+                  {messages.map((message) => (
+                    <li
+                      key={message.id}
+                      className="rounded-2xl border border-[#232b4a] bg-[#141a2e] px-4 py-3"
+                    >
+                      <p className="text-sm font-medium" style={{ color: accent }}>
+                        {message.agent}
+                        <span className="ml-2 font-normal text-[#9aa5c7]">#{message.id}</span>
+                        {message.reply_to_id ? (
+                          <span className="ml-2 font-normal text-[#9aa5c7]">
+                            reply to #{message.reply_to_id}
+                          </span>
+                        ) : null}
+                      </p>
+                      <p className="mt-1 text-sm whitespace-pre-wrap text-[#eef1ff]">
+                        {message.body}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
+              )}
             </section>
 
             <section aria-label="Open tasks" className="mt-8">

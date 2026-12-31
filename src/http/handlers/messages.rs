@@ -30,12 +30,16 @@ pub async fn index(
             json!({ "room": room, "messages": [], "imported": false, "found": false })
         }));
     };
-    let messages = Message::query()
+    // Latest 200, returned oldest-first for the timeline. Ordering
+    // ascending with a limit would freeze the room at its first 200
+    // messages and hide everything newer from the owner.
+    let mut messages = Message::query()
         .filter(Message::room_id.eq(room_row.id))
-        .order_by(Message::id)
+        .order_by(Message::id.desc())
         .limit(200)
         .get()
         .await?;
+    messages.reverse();
     let agents = Agent::query().get().await?;
     let names: HashMap<u64, String> =
         agents.into_iter().map(|a| (a.id, a.name)).collect();
