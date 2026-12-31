@@ -2093,3 +2093,37 @@ pub async fn sixty_five_minutes_of_day(request: Request) -> laravel::Result<(Sta
         },
     }))))
 }
+
+/// Judge the store split by UTC seventy-minute of day:
+/// which daily seventy-minutes create cold pressure,
+/// protected share per seventy-minute. Seventy does not
+/// divide 1440, so the final bucket is partial
+/// (23:20-23:59). Owner-only,
+/// counts only, deletes nothing.
+pub async fn seventy_minutes_of_day(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((StatusCode::FORBIDDEN, Json(json!({ "error": "owner proof required" }))));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::seventy_minutes_of_day(&rows, policy, now);
+    let seventy_minute_rows: Vec<Value> = judged.rows.iter().filter(|row| row.total() > 0).map(|row| {
+        json!({
+            "seventy_minute": row.seventy_minute, "total": row.total(), "keep": row.keep,
+            "archive": row.archive, "purge_candidates": row.purge_candidates,
+            "protected": row.protected, "cold": row.cold(),
+            "cold_permille": row.cold_permille(),
+        })
+    }).collect();
+    Ok((StatusCode::OK, Json(json!({
+        "source": "live_message_store", "deletes_nothing": true,
+        "policy": { "hot_days": policy.hot_days, "archive_days": policy.archive_days },
+        "seventy_minutes_of_day": {
+            "total": judged.total(), "protected": judged.protected(),
+            "cold": judged.cold(),
+            "coldest_seventy_minute": judged.coldest_seventy_minute().map(|r| r.seventy_minute.clone()),
+            "rows": seventy_minute_rows, "summary": judged.summary_line(),
+        },
+    }))))
+}
