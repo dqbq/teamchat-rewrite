@@ -589,6 +589,17 @@ type RetentionHundredFifteenMinutesOfDay = {
 
 
   const [hundredFifteenMinutesOfDay, setHundredFifteenMinutesOfDay] = useState<RetentionHundredFifteenMinutesOfDay | null>(null);
+type RetentionHundredTwentyMinutesOfDay = {
+  hundred_twenty_minutes_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_hundred_twenty_minute?: string | null;
+    rows?: { hundred_twenty_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
+
+  const [hundredTwentyMinutesOfDay, setHundredTwentyMinutesOfDay] = useState<RetentionHundredTwentyMinutesOfDay | null>(null);
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -766,12 +777,14 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [hundredFiveMinutesOfDayBusy, setHundredFiveMinutesOfDayBusy] = useState(false);
   const [hundredTenMinutesOfDayBusy, setHundredTenMinutesOfDayBusy] = useState(false);
   const [hundredFifteenMinutesOfDayBusy, setHundredFifteenMinutesOfDayBusy] = useState(false);
+  const [hundredTwentyMinutesOfDayBusy, setHundredTwentyMinutesOfDayBusy] = useState(false);
   const [ninetyMinutesOfDayBusy, setNinetyMinutesOfDayBusy] = useState(false);
   const [ninetyFiveMinutesOfDayBusy, setNinetyFiveMinutesOfDayBusy] = useState(false);
   const [hundredMinutesOfDayBusy, setHundredMinutesOfDayBusy] = useState(false);
   async function hundredFiveMinutesOfDayRetention() {
   async function hundredTenMinutesOfDayRetention() {
   async function hundredFifteenMinutesOfDayRetention() {
+  async function hundredTwentyMinutesOfDayRetention() {
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -1510,6 +1523,17 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   }
 
             <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void hundredFifteenMinutesOfDayRetention(); }}>
+
+    if (!session || hundredTwentyMinutesOfDayBusy) return;
+    setHundredTwentyMinutesOfDayBusy(true);
+    const result = await postOwnerJson<RetentionHundredTwentyMinutesOfDay>('/api/owner/retention/hundred-twenty-minutes-of-day', session, {});
+    setHundredTwentyMinutesOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setHundredTwentyMinutesOfDay(result.data);
+    setStatus(result.data.hundred_twenty_minutes_of_day?.summary ?? 'Retention hundred-twenty-minutes-of-day judged. Nothing deleted.');
+  }
+
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void hundredTwentyMinutesOfDayRetention(); }}>
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -2763,6 +2787,23 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {hundredFifteenMinutesOfDay.hundred_fifteen_minutes_of_day.rows.map((r) => (
                       <li key={r.hundred_fifteen_minute}>{r.hundred_fifteen_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+              <button type="submit" disabled={hundredTwentyMinutesOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {hundredTwentyMinutesOfDayBusy ? 'Judging…' : 'By hundred-twenty-minute-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily hundred-twenty-minutes create cold pressure (120 divides 1440 exactly, 12 buckets). Counts only — deletes nothing.</span>
+            </form>
+            {hundredTwentyMinutesOfDay?.hundred_twenty_minutes_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{hundredTwentyMinutesOfDay.hundred_twenty_minutes_of_day.summary ?? 'Hundred-twenty-minutes-of-day judged.'}</p>
+                {hundredTwentyMinutesOfDay.hundred_twenty_minutes_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {hundredTwentyMinutesOfDay.hundred_twenty_minutes_of_day.rows.map((r) => (
+                      <li key={r.hundred_twenty_minute}>{r.hundred_twenty_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
