@@ -6954,6 +6954,149 @@ mod twenty_minute_of_day_tests {
     }
 }
 
+/// UTC thirty-minute-of-day index for a posted-at
+/// timestamp, 0 for 00:00 through 47 for 23:30.
+/// Unknown age lands in bucket 48, stays protected.
+pub fn thirty_minute_of_day(posted_at_secs: Option<i64>) -> usize {
+    let Some(secs) = posted_at_secs else {
+        return 48;
+    };
+    (secs.rem_euclid(SECS_PER_DAY) / 1800) as usize
+}
+
+/// One UTC thirty-minute-of-day's rows split by current
+/// fate, protected share named, mirroring half-hours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThirtyMinuteOfDayRow {
+    pub thirty_minute: String,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl ThirtyMinuteOfDayRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 { 0 } else { self.cold() * 1000 / self.total() }
+    }
+}
+
+/// The store split by UTC thirty-minute of day under the
+/// live policy. Fixed 000-first order, unknown last.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThirtyMinutesOfDay {
+    pub rows: Vec<ThirtyMinuteOfDayRow>,
+}
+
+impl ThirtyMinutesOfDay {
+    pub fn total(&self) -> usize { self.rows.iter().map(ThirtyMinuteOfDayRow::total).sum() }
+    pub fn cold(&self) -> usize { self.rows.iter().map(ThirtyMinuteOfDayRow::cold).sum() }
+    pub fn protected(&self) -> usize { self.rows.iter().map(|r| r.protected).sum() }
+    /// Thirty-minute with most cold rows; ties keep earliest.
+    pub fn coldest_thirty_minute(&self) -> Option<&ThirtyMinuteOfDayRow> {
+        self.rows.iter().filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&ThirtyMinuteOfDayRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention thirty-minutes-of-day: store is empty".to_string();
+        }
+        let coldest = self.coldest_thirty_minute()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.thirty_minute, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention thirty-minutes-of-day: {} messages by UTC thirty-minute of day, {} protected, {} cold{}",
+            self.total(), self.protected(), self.cold(), coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC thirty-minute of day and
+/// fate. Pure, fixed 000-first order, unknown last.
+pub fn thirty_minutes_of_day(rows: &[LiveRow], policy: Policy, now_secs: i64) -> ThirtyMinutesOfDay {
+    let mut out: Vec<ThirtyMinuteOfDayRow> = (0..=48)
+        .map(|i| ThirtyMinuteOfDayRow {
+            thirty_minute: if i == 48 { "unknown".to_string() } else { format!("{:03}", i) },
+            keep: 0, archive: 0, purge_candidates: 0, protected: 0,
+        }).collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = thirty_minute_of_day(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(reason, Reason::OwnerAuthored | Reason::Pinned | Reason::HasReplies | Reason::AgeUnknown) {
+            out[index].protected += 1;
+        }
+    }
+    ThirtyMinutesOfDay { rows: out }
+}
+
+#[cfg(test)]
+mod thirty_minute_of_day_tests {
+    use super::*;
+    const MONDAY: i64 = 1_704_067_200;
+    const NOW: i64 = MONDAY + 800 * SECS_PER_DAY;
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow { id, room: "rewrite-lab".to_string(), agent_name: agent.to_string(),
+            pinned: false, reply_count: 0, posted_at_secs }
+    }
+    #[test]
+    fn thirty_minutes_of_day_split_by_utc_thirty_minute_and_fate() {
+        assert_eq!(thirty_minute_of_day(Some(MONDAY)), 0);
+        assert_eq!(thirty_minute_of_day(Some(MONDAY + 29 * 60)), 0);
+        assert_eq!(thirty_minute_of_day(Some(MONDAY + 30 * 60)), 1);
+        assert_eq!(thirty_minute_of_day(Some(MONDAY + 23 * 3600 + 30 * 60)), 47);
+        assert_eq!(thirty_minute_of_day(None), 48);
+        let rows = [
+            row(1, "you", Some(MONDAY)),
+            row(2, "brainGAS-api", Some(MONDAY + 61 * 60)),
+            row(3, "brainGAS-qa", Some(MONDAY + 61 * 60 + 30)),
+            row(4, "brainGAS-db", None),
+        ];
+        let judged = thirty_minutes_of_day(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows.len(), 49);
+        assert_eq!(judged.rows[0].thirty_minute, "000");
+        assert_eq!(judged.rows[2].thirty_minute, "002");
+        assert_eq!(judged.rows[2].purge_candidates, 2);
+        assert_eq!(judged.rows[2].cold_permille(), 1000);
+        assert_eq!(judged.rows[48].thirty_minute, "unknown");
+        assert_eq!(judged.coldest_thirty_minute().map(|r| r.thirty_minute.as_str()), Some("002"));
+        assert!(judged.summary_line().contains("4 messages by UTC thirty-minute of day"));
+    }
+    #[test]
+    fn empty_store_thirty_minutes_of_day_are_honest_zeroes() {
+        let judged = thirty_minutes_of_day(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 49);
+        assert!(judged.coldest_thirty_minute().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
+
+
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;

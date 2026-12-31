@@ -1895,3 +1895,35 @@ pub async fn twenty_minutes_of_day(request: Request) -> laravel::Result<(StatusC
         },
     }))))
 }
+
+/// Judge the store split by UTC thirty-minute of day:
+/// which daily thirty-minutes create cold pressure,
+/// protected share per thirty-minute. Owner-only,
+/// counts only, deletes nothing.
+pub async fn thirty_minutes_of_day(request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let now = now_secs();
+    if !owner_proved(&request, now) {
+        return Ok((StatusCode::FORBIDDEN, Json(json!({ "error": "owner proof required" }))));
+    }
+    let policy = Policy::default();
+    let rows = live_rows().await?;
+    let judged = retention::thirty_minutes_of_day(&rows, policy, now);
+    let thirty_minute_rows: Vec<Value> = judged.rows.iter().filter(|row| row.total() > 0).map(|row| {
+        json!({
+            "thirty_minute": row.thirty_minute, "total": row.total(), "keep": row.keep,
+            "archive": row.archive, "purge_candidates": row.purge_candidates,
+            "protected": row.protected, "cold": row.cold(),
+            "cold_permille": row.cold_permille(),
+        })
+    }).collect();
+    Ok((StatusCode::OK, Json(json!({
+        "source": "live_message_store", "deletes_nothing": true,
+        "policy": { "hot_days": policy.hot_days, "archive_days": policy.archive_days },
+        "thirty_minutes_of_day": {
+            "total": judged.total(), "protected": judged.protected(),
+            "cold": judged.cold(),
+            "coldest_thirty_minute": judged.coldest_thirty_minute().map(|r| r.thirty_minute.clone()),
+            "rows": thirty_minute_rows, "summary": judged.summary_line(),
+        },
+    }))))
+}
