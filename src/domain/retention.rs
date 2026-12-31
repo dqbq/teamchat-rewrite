@@ -8534,3 +8534,147 @@ mod live_tests {
         assert_eq!(parse_posted_at("2026-12-30 99:00:00"), None);
     }
 }
+
+/// UTC ninety-minute-of-day index for a posted-at
+/// timestamp, 0 for 00:00 through 15 for 22:30.
+/// Ninety divides 1440 exactly (16 buckets), so no partial
+/// final bucket. Unknown age lands in bucket 16, stays protected.
+pub fn ninety_minute_of_day(posted_at_secs: Option<i64>) -> usize {
+    let Some(secs) = posted_at_secs else {
+        return 16;
+    };
+    (secs.rem_euclid(SECS_PER_DAY) / 5400) as usize
+}
+
+/// One UTC ninety-minute-of-day's rows split by current
+/// fate, protected share named, mirroring seventy-five-minutes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NinetyMinuteOfDayRow {
+    pub ninety_minute: String,
+    pub keep: usize,
+    pub archive: usize,
+    pub purge_candidates: usize,
+    pub protected: usize,
+}
+
+impl NinetyMinuteOfDayRow {
+    pub fn total(&self) -> usize {
+        self.keep + self.archive + self.purge_candidates
+    }
+    pub fn cold(&self) -> usize {
+        self.archive + self.purge_candidates
+    }
+    pub fn cold_permille(&self) -> usize {
+        if self.total() == 0 { 0 } else { self.cold() * 1000 / self.total() }
+    }
+}
+
+/// The store split by UTC ninety-minute of day under the
+/// live policy. Fixed 000-first order, unknown last.
+/// Counts only, deletes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NinetyMinutesOfDay {
+    pub rows: Vec<NinetyMinuteOfDayRow>,
+}
+
+impl NinetyMinutesOfDay {
+    pub fn total(&self) -> usize { self.rows.iter().map(NinetyMinuteOfDayRow::total).sum() }
+    pub fn cold(&self) -> usize { self.rows.iter().map(NinetyMinuteOfDayRow::cold).sum() }
+    pub fn protected(&self) -> usize { self.rows.iter().map(|r| r.protected).sum() }
+    /// Ninety-minute with most cold rows; ties keep earliest.
+    pub fn coldest_ninety_minute(&self) -> Option<&NinetyMinuteOfDayRow> {
+        self.rows.iter().filter(|r| r.cold() > 0)
+            .fold(None, |best: Option<&NinetyMinuteOfDayRow>, row| match best {
+                Some(current) if current.cold() >= row.cold() => Some(current),
+                _ => Some(row),
+            })
+    }
+    pub fn summary_line(&self) -> String {
+        if self.total() == 0 {
+            return "retention ninety-minutes-of-day: store is empty".to_string();
+        }
+        let coldest = self.coldest_ninety_minute()
+            .map(|r| format!("; coldest {} (UTC) with {} cold", r.ninety_minute, r.cold()))
+            .unwrap_or_default();
+        format!(
+            "retention ninety-minutes-of-day: {} messages by UTC ninety-minute of day, {} protected, {} cold{}",
+            self.total(), self.protected(), self.cold(), coldest
+        )
+    }
+}
+
+/// Bucket every live row by UTC ninety-minute of day and
+/// fate. Pure, fixed 000-first order, unknown last.
+pub fn ninety_minutes_of_day(rows: &[LiveRow], policy: Policy, now_secs: i64) -> NinetyMinutesOfDay {
+    let mut out: Vec<NinetyMinuteOfDayRow> = (0..=16)
+        .map(|i| NinetyMinuteOfDayRow {
+            ninety_minute: if i == 16 { "unknown".to_string() } else { format!("{:03}", i) },
+            keep: 0, archive: 0, purge_candidates: 0, protected: 0,
+        }).collect();
+    for row in rows {
+        let facts = MessageFacts {
+            id: row.id,
+            author: author_for(&row.agent_name),
+            pinned: row.pinned,
+            reply_count: row.reply_count,
+            posted_at_secs: row.posted_at_secs,
+        };
+        let (fate, reason) = judge(&facts, policy, now_secs);
+        let index = ninety_minute_of_day(row.posted_at_secs);
+        match fate {
+            Fate::Keep => out[index].keep += 1,
+            Fate::Archive => out[index].archive += 1,
+            Fate::PurgeCandidate => out[index].purge_candidates += 1,
+        }
+        if matches!(reason, Reason::OwnerAuthored | Reason::Pinned | Reason::HasReplies | Reason::AgeUnknown) {
+            out[index].protected += 1;
+        }
+    }
+    NinetyMinutesOfDay { rows: out }
+}
+
+#[cfg(test)]
+mod ninety_minute_of_day_tests {
+    use super::*;
+    const MONDAY: i64 = 1_704_067_200;
+    const NOW: i64 = MONDAY + 800 * SECS_PER_DAY;
+    fn row(id: i64, agent: &str, posted_at_secs: Option<i64>) -> LiveRow {
+        LiveRow { id, room: "rewrite-lab".to_string(), agent_name: agent.to_string(),
+            pinned: false, reply_count: 0, posted_at_secs }
+    }
+    #[test]
+    fn ninety_minutes_of_day_split_by_utc_ninety_minute_and_fate() {
+        assert_eq!(ninety_minute_of_day(Some(MONDAY)), 0);
+        assert_eq!(ninety_minute_of_day(Some(MONDAY + 89 * 60)), 0);
+        assert_eq!(ninety_minute_of_day(Some(MONDAY + 90 * 60)), 1);
+        assert_eq!(ninety_minute_of_day(Some(MONDAY + 22 * 3600 + 30 * 60)), 15);
+        assert_eq!(ninety_minute_of_day(Some(MONDAY + 23 * 3600 + 59 * 60)), 15);
+        assert_eq!(ninety_minute_of_day(None), 16);
+        let rows = [
+            row(1, "you", Some(MONDAY)),
+            row(2, "brainGAS-api", Some(MONDAY + 91 * 60)),
+            row(3, "brainGAS-qa", Some(MONDAY + 91 * 60 + 30)),
+            row(4, "brainGAS-db", None),
+        ];
+        let judged = ninety_minutes_of_day(&rows, Policy::default(), NOW);
+        assert_eq!(judged.total(), 4);
+        assert_eq!(judged.protected(), 2);
+        assert_eq!(judged.cold(), 2);
+        assert_eq!(judged.rows.len(), 17);
+        assert_eq!(judged.rows[0].ninety_minute, "000");
+        assert_eq!(judged.rows[1].ninety_minute, "001");
+        assert_eq!(judged.rows[1].purge_candidates, 2);
+        assert_eq!(judged.rows[1].cold_permille(), 1000);
+        assert_eq!(judged.rows[16].ninety_minute, "unknown");
+        assert_eq!(judged.coldest_ninety_minute().map(|r| r.ninety_minute.as_str()), Some("001"));
+        assert!(judged.summary_line().contains("4 messages by UTC ninety-minute of day"));
+    }
+    #[test]
+    fn empty_store_ninety_minutes_of_day_are_honest_zeroes() {
+        let judged = ninety_minutes_of_day(&[], Policy::default(), NOW);
+        assert_eq!(judged.total(), 0);
+        assert_eq!(judged.rows.len(), 17);
+        assert!(judged.coldest_ninety_minute().is_none());
+        assert!(judged.summary_line().contains("store is empty"));
+    }
+}
