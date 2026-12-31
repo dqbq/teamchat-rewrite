@@ -503,6 +503,15 @@ type RetentionSeventyMinutesOfDay = {
   };
 };
 
+type RetentionSeventyFiveMinutesOfDay = {
+  seventy_five_minutes_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_seventy_five_minute?: string | null;
+    rows?: { seventy_five_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -668,6 +677,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [sixtyFiveMinutesOfDayBusy, setSixtyFiveMinutesOfDayBusy] = useState(false);
   const [seventyMinutesOfDay, setSeventyMinutesOfDay] = useState<RetentionSeventyMinutesOfDay | null>(null);
   const [seventyMinutesOfDayBusy, setSeventyMinutesOfDayBusy] = useState(false);
+  const [seventyFiveMinutesOfDay, setSeventyFiveMinutesOfDay] = useState<RetentionSeventyFiveMinutesOfDay | null>(null);
+  const [seventyFiveMinutesOfDayBusy, setSeventyFiveMinutesOfDayBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -1312,6 +1323,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     if (!result.ok) { setStatus(result.error); return; }
     setSeventyMinutesOfDay(result.data);
     setStatus(result.data.seventy_minutes_of_day?.summary ?? 'Retention seventy-minutes-of-day judged. Nothing deleted.');
+  }
+
+  async function seventyFiveMinutesOfDayRetention() {
+    if (!session || seventyFiveMinutesOfDayBusy) return;
+    setSeventyFiveMinutesOfDayBusy(true);
+    const result = await postOwnerJson<RetentionSeventyFiveMinutesOfDay>('/api/owner/retention/seventy-five-minutes-of-day', session, {});
+    setSeventyFiveMinutesOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setSeventyFiveMinutesOfDay(result.data);
+    setStatus(result.data.seventy_five_minutes_of_day?.summary ?? 'Retention seventy-five-minutes-of-day judged. Nothing deleted.');
   }
 
   function lock() {
@@ -2408,6 +2429,24 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {seventyMinutesOfDay.seventy_minutes_of_day.rows.map((r) => (
                       <li key={r.seventy_minute}>{r.seventy_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void seventyFiveMinutesOfDayRetention(); }}>
+              <button type="submit" disabled={seventyFiveMinutesOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {seventyFiveMinutesOfDayBusy ? 'Judging…' : 'By seventy-five-minute-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily seventy-five-minutes create cold pressure (final bucket partial, 23:45-23:59). Counts only — deletes nothing.</span>
+            </form>
+            {seventyFiveMinutesOfDay?.seventy_five_minutes_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{seventyFiveMinutesOfDay.seventy_five_minutes_of_day.summary ?? 'Seventy-five-minutes-of-day judged.'}</p>
+                {seventyFiveMinutesOfDay.seventy_five_minutes_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {seventyFiveMinutesOfDay.seventy_five_minutes_of_day.rows.map((r) => (
+                      <li key={r.seventy_five_minute}>{r.seventy_five_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
