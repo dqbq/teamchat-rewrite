@@ -557,6 +557,16 @@ type RetentionHundredMinutesOfDay = {
   };
 };
 
+type RetentionHundredFiveMinutesOfDay = {
+  hundred_five_minutes_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_hundred_five_minute?: string | null;
+    rows?: { hundred_five_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
+  const [hundredFiveMinutesOfDay, setHundredFiveMinutesOfDay] = useState<RetentionHundredFiveMinutesOfDay | null>(null);
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -731,9 +741,11 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [ninetyMinutesOfDay, setNinetyMinutesOfDay] = useState<RetentionNinetyMinutesOfDay | null>(null);
   const [ninetyFiveMinutesOfDay, setNinetyFiveMinutesOfDay] = useState<RetentionNinetyFiveMinutesOfDay | null>(null);
   const [hundredMinutesOfDay, setHundredMinutesOfDay] = useState<RetentionHundredMinutesOfDay | null>(null);
+  const [hundredFiveMinutesOfDayBusy, setHundredFiveMinutesOfDayBusy] = useState(false);
   const [ninetyMinutesOfDayBusy, setNinetyMinutesOfDayBusy] = useState(false);
   const [ninetyFiveMinutesOfDayBusy, setNinetyFiveMinutesOfDayBusy] = useState(false);
   const [hundredMinutesOfDayBusy, setHundredMinutesOfDayBusy] = useState(false);
+  async function hundredFiveMinutesOfDayRetention() {
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -1440,6 +1452,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.hundred_minutes_of_day?.summary ?? 'Retention hundred-minutes-of-day judged. Nothing deleted.');
   }
 
+    if (!session || hundredFiveMinutesOfDayBusy) return;
+    setHundredFiveMinutesOfDayBusy(true);
+    const result = await postOwnerJson<RetentionHundredFiveMinutesOfDay>('/api/owner/retention/hundred-five-minutes-of-day', session, {});
+    setHundredFiveMinutesOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setHundredFiveMinutesOfDay(result.data);
+    setStatus(result.data.hundred_five_minutes_of_day?.summary ?? 'Retention hundred-five-minutes-of-day judged. Nothing deleted.');
+  }
+
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void hundredFiveMinutesOfDayRetention(); }}>
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -2642,6 +2664,23 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {hundredMinutesOfDay.hundred_minutes_of_day.rows.map((r) => (
                       <li key={r.hundred_minute}>{r.hundred_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+              <button type="submit" disabled={hundredFiveMinutesOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {hundredFiveMinutesOfDayBusy ? 'Judging…' : 'By hundred-five-minute-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily hundred-five-minutes create cold pressure (105 does not divide 1440, 14 buckets, final partial 75m). Counts only — deletes nothing.</span>
+            </form>
+            {hundredFiveMinutesOfDay?.hundred_five_minutes_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{hundredFiveMinutesOfDay.hundred_five_minutes_of_day.summary ?? 'Hundred-five-minutes-of-day judged.'}</p>
+                {hundredFiveMinutesOfDay.hundred_five_minutes_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {hundredFiveMinutesOfDay.hundred_five_minutes_of_day.rows.map((r) => (
+                      <li key={r.hundred_five_minute}>{r.hundred_five_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
