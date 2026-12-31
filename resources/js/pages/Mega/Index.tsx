@@ -483,6 +483,15 @@ type RetentionFiftyFiveMinutesOfDay = {
     rows?: { fifty_five_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
     summary?: string;
   };
+
+
+type RetentionSixtyFiveMinutesOfDay = {
+  sixty_five_minutes_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_sixty_five_minute?: string | null;
+    rows?: { sixty_five_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
 };
 
 type RetentionWindows = {
@@ -646,6 +655,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [fiftyMinutesOfDayBusy, setFiftyMinutesOfDayBusy] = useState(false);
   const [fiftyFiveMinutesOfDay, setFiftyFiveMinutesOfDay] = useState<RetentionFiftyFiveMinutesOfDay | null>(null);
   const [fiftyFiveMinutesOfDayBusy, setFiftyFiveMinutesOfDayBusy] = useState(false);
+  const [sixtyFiveMinutesOfDay, setSixtyFiveMinutesOfDay] = useState<RetentionSixtyFiveMinutesOfDay | null>(null);
+  const [sixtyFiveMinutesOfDayBusy, setSixtyFiveMinutesOfDayBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -699,6 +710,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setFortyFiveMinutesOfDay(null);
         setFiftyMinutesOfDay(null);
         setFiftyFiveMinutesOfDay(null);
+        setSixtyFiveMinutesOfDay(null);
         setStatus('Owner session refused or expired. Unlock again.');
       } else {
         setStatus(result.error);
@@ -1270,6 +1282,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     setStatus(result.data.fifty_five_minutes_of_day?.summary ?? 'Retention fifty-five-minutes-of-day judged. Nothing deleted.');
   }
 
+  async function sixtyFiveMinutesOfDayRetention() {
+    if (!session || sixtyFiveMinutesOfDayBusy) return;
+    setSixtyFiveMinutesOfDayBusy(true);
+    const result = await postOwnerJson<RetentionSixtyFiveMinutesOfDay>('/api/owner/retention/sixty-five-minutes-of-day', session, {});
+    setSixtyFiveMinutesOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setSixtyFiveMinutesOfDay(result.data);
+    setStatus(result.data.sixty_five_minutes_of_day?.summary ?? 'Retention sixty-five-minutes-of-day judged. Nothing deleted.');
+  }
+
   function lock() {
     clearOwnerSession();
     setSession(null);
@@ -1315,6 +1337,7 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
         setFortyFiveMinutesOfDay(null);
         setFiftyMinutesOfDay(null);
         setFiftyFiveMinutesOfDay(null);
+        setSixtyFiveMinutesOfDay(null);
     setStatus('Owner session cleared on this tab. Metrics hidden.');
   }
 
@@ -2326,6 +2349,24 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {fiftyFiveMinutesOfDay.fifty_five_minutes_of_day.rows.map((r) => (
                       <li key={r.fifty_five_minute}>{r.fifty_five_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void sixtyFiveMinutesOfDayRetention(); }}>
+              <button type="submit" disabled={sixtyFiveMinutesOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {sixtyFiveMinutesOfDayBusy ? 'Judging…' : 'By sixty-five-minute-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily sixty-five-minutes create cold pressure (final bucket partial, 23:50-23:59). Counts only — deletes nothing.</span>
+            </form>
+            {sixtyFiveMinutesOfDay?.sixty_five_minutes_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{sixtyFiveMinutesOfDay.sixty_five_minutes_of_day.summary ?? 'Sixty-five-minutes-of-day judged.'}</p>
+                {sixtyFiveMinutesOfDay.sixty_five_minutes_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {sixtyFiveMinutesOfDay.sixty_five_minutes_of_day.rows.map((r) => (
+                      <li key={r.sixty_five_minute}>{r.sixty_five_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
