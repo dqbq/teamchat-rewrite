@@ -530,6 +530,15 @@ type RetentionEightyFiveMinutesOfDay = {
   };
 };
 
+type RetentionNinetyMinutesOfDay = {
+  ninety_minutes_of_day?: {
+    total?: number; protected?: number; cold?: number;
+    coldest_ninety_minute?: string | null;
+    rows?: { ninety_minute: string; total: number; keep: number; archive: number; purge_candidates: number; protected: number; cold_permille: number }[];
+    summary?: string;
+  };
+};
+
 type RetentionWindows = {
   windows?: {
     total?: number;
@@ -701,6 +710,8 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
   const [eightyMinutesOfDayBusy, setEightyMinutesOfDayBusy] = useState(false);
   const [eightyFiveMinutesOfDay, setEightyFiveMinutesOfDay] = useState<RetentionEightyFiveMinutesOfDay | null>(null);
   const [eightyFiveMinutesOfDayBusy, setEightyFiveMinutesOfDayBusy] = useState(false);
+  const [ninetyMinutesOfDay, setNinetyMinutesOfDay] = useState<RetentionNinetyMinutesOfDay | null>(null);
+  const [ninetyMinutesOfDayBusy, setNinetyMinutesOfDayBusy] = useState(false);
 
   async function load(activeSession: string) {
     setLoading(true);
@@ -1375,6 +1386,16 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
     if (!result.ok) { setStatus(result.error); return; }
     setEightyFiveMinutesOfDay(result.data);
     setStatus(result.data.eighty_five_minutes_of_day?.summary ?? 'Retention eighty-five-minutes-of-day judged. Nothing deleted.');
+  }
+
+  async function ninetyMinutesOfDayRetention() {
+    if (!session || ninetyMinutesOfDayBusy) return;
+    setNinetyMinutesOfDayBusy(true);
+    const result = await postOwnerJson<RetentionNinetyMinutesOfDay>('/api/owner/retention/ninety-minutes-of-day', session, {});
+    setNinetyMinutesOfDayBusy(false);
+    if (!result.ok) { setStatus(result.error); return; }
+    setNinetyMinutesOfDay(result.data);
+    setStatus(result.data.ninety_minutes_of_day?.summary ?? 'Retention ninety-minutes-of-day judged. Nothing deleted.');
   }
 
   function lock() {
@@ -2525,6 +2546,24 @@ export default function Index({ mega: initialMega }: { mega?: Mega | null }) {
                   <ul className="mt-2 space-y-1 text-[#9aa5c7]">
                     {eightyFiveMinutesOfDay.eighty_five_minutes_of_day.rows.map((r) => (
                       <li key={r.eighty_five_minute}>{r.eighty_five_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form className="mt-4 flex flex-wrap items-center gap-3" onSubmit={(event) => { event.preventDefault(); void ninetyMinutesOfDayRetention(); }}>
+              <button type="submit" disabled={ninetyMinutesOfDayBusy} className="rounded-xl bg-[#7c5cff] px-4 py-2 text-sm font-medium text-white disabled:opacity-60">
+                {ninetyMinutesOfDayBusy ? 'Judging…' : 'By ninety-minute-of-day'}
+              </button>
+              <span className="text-sm text-[#9aa5c7]">Which UTC daily ninety-minutes create cold pressure (90 divides 1440 exactly, 16 buckets). Counts only — deletes nothing.</span>
+            </form>
+            {ninetyMinutesOfDay?.ninety_minutes_of_day ? (
+              <div className="mt-3 text-sm text-[#c6cdea]">
+                <p>{ninetyMinutesOfDay.ninety_minutes_of_day.summary ?? 'Ninety-minutes-of-day judged.'}</p>
+                {ninetyMinutesOfDay.ninety_minutes_of_day.rows?.length ? (
+                  <ul className="mt-2 space-y-1 text-[#9aa5c7]">
+                    {ninetyMinutesOfDay.ninety_minutes_of_day.rows.map((r) => (
+                      <li key={r.ninety_minute}>{r.ninety_minute} (UTC): {r.total} ({r.keep} keep, {r.archive} archive, {r.purge_candidates} purge-candidates, {r.protected} protected, {(r.cold_permille / 10).toFixed(1)}% cold)</li>
                     ))}
                   </ul>
                 ) : null}
